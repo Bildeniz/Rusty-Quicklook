@@ -20,7 +20,7 @@ mod work;
 use preview::{PreviewEvent, PreviewOptions, PreviewWindow};
 use rusty_quicklook::{
     controller::{Change, Controller, OpenMode, RequestId, WindowId},
-    input::{Action, KeyEvent, Keyboard},
+    input::{Action, Key, KeyEvent, Keyboard},
     protocol::{Command, Outcome, Request},
     sdk::{Action as ViewerAction, ActionReply, ActionStatus, NavigationTarget},
     settings::{Settings, data_directory},
@@ -69,10 +69,10 @@ const CLAIMED: u8 = 1;
 const CANCELLED: u8 = 2;
 
 enum Event {
-    Key(KeyEvent),
+    Key(u64, KeyEvent),
     RenderDone(u64, Box<Event>),
     CheckExpired(RequestId),
-    Selection(u64, io::Result<Option<PathBuf>>),
+    Selection(u64, io::Result<Option<selection::SelectedItem>>),
     Content(RequestId, Content),
     Progress(RequestId, String),
     FileStamp(RequestId, Option<Stamp>),
@@ -81,6 +81,7 @@ enum Event {
     TrayMenu,
     TrayAction(usize),
     TaskbarCreated,
+    RetryTray,
     Tick,
     SessionReset,
     Exit,
@@ -97,7 +98,7 @@ struct WakeSender {
 
 impl WakeSender {
     fn send(&self, event: Event) -> bool {
-        if matches!(event, Event::Key(_) | Event::Tick) {
+        if matches!(event, Event::Key(..) | Event::Tick) {
             if self.input.try_send(event).is_err() {
                 self.input_overflow.store(true, Ordering::Release);
                 self.notify();
@@ -153,7 +154,10 @@ impl Drop for Window {
     }
 }
 
+const SELECTION_TIMEOUT: Duration = Duration::from_secs(2);
+
 struct SelectionRequest {
+    started: Instant,
     id: u64,
     hwnd: isize,
     origin: selection::ShellOrigin,
@@ -380,9 +384,10 @@ pub fn run() -> io::Result<()> {
         }
     }
     app.log("shutdown", None, None);
+    drop(control_requests);
     drop(hook);
-    drop(listener);
     app.windows.clear();
+    drop(listener);
     drop(app);
     drop(instance);
     Ok(())
@@ -422,8 +427,9 @@ impl App {
                 if self.workers.completed(worker) {
                     self.event(*result);
                 }
-                self.tray
-                    .watch_active(!self.windows.is_empty() || self.workers.busy());
+                self.tray.watch_active(
+                    self.selection.is_some() || !self.windows.is_empty() || self.workers.busy(),
+                );
             }
             Event::CheckExpired(request) => {
                 if let Some(window) = self.windows.get_mut(&request.window)
@@ -432,7 +438,7 @@ impl App {
                     window.checking = false;
                 }
             }
-            Event::Key(event) => self.key(event),
+            Event::Key(sequence, event) => self.key(sequence, event),
             Event::Selection(id, result) => self.selected(id, result),
             Event::Progress(request, body) => {
                 if self.controller.accepts(request)
@@ -510,13 +516,17 @@ impl App {
                 }
             }
             Event::TrayAction(command) => self.tray_action(command),
-            Event::TaskbarCreated => self.tray.recreate(self.settings.show_tray),
+            Event::TaskbarCreated => {
+                self.event(Event::SessionReset);
+                self.tray.recreate(self.settings.show_tray);
+            }
+            Event::RetryTray => self.tray.show_icon(self.settings.show_tray),
             Event::Tick => self.tick(),
             Event::SessionReset => {
                 self.selection = None;
                 self.directory_request = None;
                 self.hold_origin = None;
-                self.keyboard.reset();
+                self.keyboard.reset_before(keyboard::next_sequence());
             }
             Event::Exit => self.exit = true,
         }
@@ -587,17 +597,35 @@ impl App {
                 Outcome::Applied
             }
             Command::ReloadSettings => self.reload_settings(),
+            Command::ShowTray => self.set_tray_visible(true),
             _ => Outcome::Rejected,
         }
     }
 
-    fn key(&mut self, event: KeyEvent) {
-        let Some(action) = self
-            .keyboard
-            .observe(event, self.settings.close_on_space_hold)
-        else {
-            return;
+    fn key(&mut self, sequence: u64, event: KeyEvent) {
+        let mut logical = event;
+        // An interactive viewer can take focus between Space down and up.
+        // Keep only that gesture bound to its shell origin, never another window.
+        if event.key == Key::Space
+            && let Some(origin) = self.hold_origin
+            && let Some(window) = self
+                .controller
+                .active()
+                .and_then(|id| self.windows.get(&id))
+            && window.ui.hwnd() == event.origin
+            && window.prompt_origin == origin
+        {
+            logical.origin = origin;
+        }
+        let action =
+            self.keyboard
+                .observe_ordered(sequence, logical, self.settings.close_on_space_hold);
+        let released = if event.key == Key::Space && !event.down && !event.own_replay {
+            self.hold_origin.take()
+        } else {
+            None
         };
+        let Some(action) = action else { return };
         if foreground() != event.origin {
             return;
         }
@@ -625,8 +653,8 @@ impl App {
                     self.select(event.origin, OpenMode::Switch, Flags::default(), true);
                 }
             }
-            Action::CloseAfterHold if self.hold_origin == Some(event.origin) => {
-                self.hold_origin = None;
+            Action::CloseAfterHold if released == Some(logical.origin) => {
+                self.directory_request = None;
                 self.selection = None;
                 if let Some(id) = active {
                     self.close(id);
@@ -662,7 +690,8 @@ impl App {
                         }
                         _ => {}
                     }
-                } else if shell && action == Action::Close {
+                } else if shell && matches!(action, Action::Close | Action::Open) {
+                    self.directory_request = None;
                     self.selection = None;
                 }
             }
@@ -671,7 +700,12 @@ impl App {
     }
 
     fn select(&mut self, hwnd: isize, mode: OpenMode, flags: Flags, background: bool) -> bool {
-        if background && self.selection.is_some() {
+        if background
+            && self
+                .selection
+                .as_ref()
+                .is_some_and(|request| request.started.elapsed() < SELECTION_TIMEOUT)
+        {
             return false;
         }
         let Some(origin) = selection::capture_origin(hwnd) else {
@@ -680,10 +714,16 @@ impl App {
             }
             return false;
         };
+        if !background {
+            self.selection = None;
+            self.directory_request = None;
+        }
         self.selection_id += 1;
         let id = self.selection_id;
         if self.workers.select(id, origin) {
+            self.tray.watch_active(true);
             self.selection = Some(SelectionRequest {
+                started: Instant::now(),
                 id,
                 hwnd,
                 origin,
@@ -697,7 +737,7 @@ impl App {
         }
     }
 
-    fn selected(&mut self, id: u64, result: io::Result<Option<PathBuf>>) {
+    fn selected(&mut self, id: u64, result: io::Result<Option<selection::SelectedItem>>) {
         if self
             .selection
             .as_ref()
@@ -708,12 +748,16 @@ impl App {
         let Some(pending) = self.selection.take() else {
             return;
         };
+        if pending.started.elapsed() >= SELECTION_TIMEOUT {
+            self.log("selection_expired", None, None);
+            return;
+        }
         if selection::capture_origin(pending.hwnd) != Some(pending.origin) {
             return;
         }
-        self.log("selection_resolved", None, None);
         if let Ok(path) = result {
-            let path = path.and_then(|path| safe_path(&path).ok());
+            self.log("selection_resolved", None, None);
+            let path = path.and_then(|item| safe_path(&item.into_path()).ok());
             self.open(
                 pending.mode,
                 path,
@@ -721,6 +765,8 @@ impl App {
                 Some(pending.origin),
                 pending.flags,
             );
+        } else {
+            self.log("selection_unavailable", None, None);
         }
     }
 
@@ -782,8 +828,9 @@ impl App {
                     self.log("close_acknowledged", Some(window.request), None);
                     drop(window);
                 }
-                self.tray
-                    .watch_active(!self.windows.is_empty() || self.workers.busy());
+                self.tray.watch_active(
+                    self.selection.is_some() || !self.windows.is_empty() || self.workers.busy(),
+                );
                 Outcome::Applied
             }
             Change::Load { request, path } => {
@@ -876,7 +923,7 @@ impl App {
                     && (created || origin != 0)
                     && let Some(window) = self.windows.get(&request.window)
                 {
-                    window.ui.activate_table();
+                    window.ui.activate_interactive(prompt_origin);
                 }
                 self.log("preview_visible", Some(request), Some(started.elapsed()));
                 self.tray.watch_active(true);
@@ -895,9 +942,27 @@ impl App {
     }
 
     fn tick(&mut self) {
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|r| r.started.elapsed() >= SELECTION_TIMEOUT)
+        {
+            self.selection = None;
+            let replaced = self.workers.replace_stalled_selector();
+            self.log(
+                if replaced {
+                    "selection_worker_replaced"
+                } else {
+                    "selection_worker_limit"
+                },
+                None,
+                None,
+            );
+        }
         self.workers.check_deadlines(Instant::now());
-        self.tray
-            .watch_active(!self.windows.is_empty() || self.workers.busy());
+        self.tray.watch_active(
+            self.selection.is_some() || !self.windows.is_empty() || self.workers.busy(),
+        );
         if self.controller.active().is_some() {
             self.select(foreground(), OpenMode::Switch, Flags::default(), true);
         }
@@ -1165,6 +1230,26 @@ impl App {
         self.change(change, 0, Flags::default())
     }
 
+    fn set_tray_visible(&mut self, visible: bool) -> Outcome {
+        let mut updated = self.settings.clone();
+        updated.show_tray = visible;
+        if updated.write(&self.settings_path).is_err() {
+            self.log("tray_setting_write_failed", None, None);
+            if visible {
+                self.tray.show_icon(true);
+            }
+            return Outcome::Rejected;
+        }
+        self.settings = updated;
+        self.tray.show_icon(visible);
+        self.log(
+            if visible { "tray_shown" } else { "tray_hidden" },
+            None,
+            None,
+        );
+        Outcome::Applied
+    }
+
     fn tray_action(&mut self, action: usize) {
         match action {
             tray::CHOOSE => {
@@ -1206,7 +1291,20 @@ impl App {
                 }
                 self.apply_live_settings();
             }
-            tray::UPDATES => {
+            tray::HIDE => {
+                self.set_tray_visible(false);
+            }
+            tray::RELEASES => {
+                if shell_open(
+                    0,
+                    Path::new("https://github.com/Bildeniz/Rusty-Quicklook/releases"),
+                )
+                .is_err()
+                {
+                    self.log("release_page_unavailable", None, None);
+                }
+            }
+            tray::ABOUT => {
                 static SHOWING: AtomicBool = AtomicBool::new(false);
                 if !SHOWING.swap(true, Ordering::AcqRel) {
                     // The dialog's modal loop must not block selection, IPC or tray handling.
@@ -1216,7 +1314,12 @@ impl App {
                             let version = concat!(
                                 "Rusty Quicklook ",
                                 env!("CARGO_PKG_VERSION"),
-                                "\r\nPortable development build"
+                                "\r\nPortable development build - Windows 11 x64\r\n",
+                                "\r\nExplorer and Desktop: native Shell selection.",
+                                "\r\nEverything 1.5: focused result caption.",
+                                "\r\nOpen/Save: selected local item with an exact path.",
+                                "\r\nOther Everything versions, Directory Opus, MultiCommander, IDM, File Pilot and DeskBox: experimental. Requires an accessible selected item with a full path and matching elevation.",
+                                "\r\n\r\nUse --show-tray to restore a hidden icon."
                             );
                             // SAFETY: the message strings live through the modal dialog.
                             unsafe {
@@ -1319,6 +1422,7 @@ fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> io::Result<
     let command = match first.to_str() {
         Some("--startup" | "/autorun") => return Ok(None),
         Some("--quit") => Command::Quit,
+        Some("--show-tray") => Command::ShowTray,
         Some("--settings") => Command::Settings,
         Some("--reload-settings") => Command::ReloadSettings,
         Some("--close") => Command::Close,
@@ -1524,6 +1628,20 @@ mod tests {
             r"C:\example files\Türkçe.txt"
         );
         assert!(parse_arguments(["--quit", "unexpected"].into_iter().map(OsString::from)).is_err());
+    }
+
+    #[test]
+    fn tray_recovery_is_a_pathless_wire_command() {
+        let request = parse_arguments([OsString::from("--show-tray")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Request::decode(&request.encode().unwrap()).unwrap().command,
+            Command::ShowTray
+        );
+        assert!(
+            parse_arguments(["--show-tray", "ignored"].into_iter().map(OsString::from)).is_err()
+        );
     }
 
     #[test]

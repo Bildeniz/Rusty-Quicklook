@@ -67,25 +67,7 @@ impl PreviewWindow {
             s.prompt.set(Some(children));
             ShowWindow(s.controls.get().content, SW_HIDE);
             layout(hwnd, s);
-            let previous = GetForegroundWindow();
-            if previous != hwnd && previous as isize == origin && !previous.is_null() {
-                SetForegroundWindow(hwnd);
-                // The shell can still own keyboard input after asynchronous loading.
-                // Share its input queue only for activation, never while waiting for input.
-                if GetForegroundWindow() == previous {
-                    use windows_sys::Win32::System::Threading::AttachThreadInput;
-                    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
-                    let other = GetWindowThreadProcessId(previous, null_mut());
-                    let current = GetCurrentThreadId();
-                    if other != 0 && other != current && AttachThreadInput(current, other, 1) != 0 {
-                        if GetForegroundWindow() == previous {
-                            SetForegroundWindow(hwnd);
-                            SetActiveWindow(hwnd);
-                        }
-                        AttachThreadInput(current, other, 0);
-                    }
-                }
-            }
+            self.activate_interactive(origin);
             if GetForegroundWindow() == hwnd {
                 SetFocus(children[1]);
             }

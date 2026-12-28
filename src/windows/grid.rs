@@ -9,12 +9,6 @@ pub(super) struct Grid {
     end: Cell<Pos>,
 }
 impl PreviewWindow {
-    pub fn activate_table(&self) {
-        // SAFETY: activate the requested preview immediately during input dispatch.
-        unsafe {
-            SetForegroundWindow(self.state.hwnd.get());
-        }
-    }
     pub fn owns_enter(&self) -> bool {
         self.prompt_active()
             || self.state.grid.borrow().is_some()
@@ -144,6 +138,15 @@ impl PreviewWindow {
             if GetForegroundWindow() == hwnd {
                 SetFocus(list);
             }
+        }
+    }
+}
+pub(super) fn focus_list(s: &WindowState) {
+    let list = s.grid.borrow().as_ref().map(|g| g.controls[0]);
+    if let Some(list) = list {
+        // SAFETY: the grid child is owned by this preview on the focus thread.
+        unsafe {
+            SetFocus(list);
         }
     }
 }

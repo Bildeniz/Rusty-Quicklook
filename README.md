@@ -25,7 +25,7 @@ For a build without PDFium, omit both Python commands. The staging script downlo
 
 In Explorer, select a file and press Space. Use the tray menu to choose a file, open settings, reload settings, restart or quit. The preview exposes native window controls, pin, default open and a More menu. F5 reloads, F11 toggles fullscreen, and Escape closes the active preview. Holding Space for 750 ms can close its transient preview on release.
 
-A second invocation sends its command to the current per-user Windows session. The public controls are `--toggle`, `--invoke`, `--switch`, `--close`, `--reload`, `--fullscreen`, `--open`, `--forget`, `--settings`, `--reload-settings` and `--quit`. Pass a path as the first argument with optional `--top` or `--pin` to request a combined preview action.
+A second invocation sends its command to the current per-user Windows session. The public controls are `--toggle`, `--invoke`, `--switch`, `--close`, `--reload`, `--fullscreen`, `--open`, `--forget`, `--settings`, `--reload-settings`, `--show-tray` and `--quit`. Pass a path as the first argument with optional `--top` or `--pin` to request a combined preview action.
 
 ## Viewers and native plugins
 

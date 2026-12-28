@@ -12,7 +12,7 @@ The alpha targets native Windows 11 x64. The proposed first release floor is Win
 | Windows 11 26100 | x64 / x64 | Portable | Conditional proposed floor. No run on this build. | P8-01 isolated Explorer replay with writable and read-only locations |
 | Windows 11 26200 | x64 / x64 | Portable | Conditional second target. No run on this build. | P8-01 repeat the same suite and display transitions |
 | Windows 11 26100 / 26200 | x64 / x64 | Desktop installer | Unknown. Rust signed package pending. | P7-01 fresh install, upgrade, startup and removal |
-| Windows 11 26100 / 26200 | x64 / x86 | Desktop file dialogs | Unknown. Dialog detection exists, selection unavailable. | P1-05 verify explicit decline or correct dialog item |
+| Windows 11 26100 / 26200 | x64 / x86 | Desktop file dialogs | Unknown. The x64 dialog run does not establish x86 support. | P1-05 verify explicit decline or correct dialog item |
 | Windows 10 19045 | x64 / x64 | Portable and installer | Unknown compatibility candidate. No support commitment. | P0-04 API and dependency checks, then separate P8-01 runs per channel |
 | Windows 11 26100 / 26200 | ARM64 / ARM64 | Portable and installer | Unknown. SDK architecture exists, native binary, helpers and verified ARM64 PDFium package pending. | P7-01 and P8-01 native hardware replay per channel |
 | Windows 11 26100 / 26200 | ARM64 / x64 | Emulated provider | Unknown. No cross-architecture selector evidence. | P1-05 test a named provider with matching privileges |
@@ -26,8 +26,8 @@ The source pin includes x64 and ARM64 selection libraries. The 4.6.0 portable re
 | Path | Current evidence | Remaining boundary |
 |---|---|---|
 | Local Explorer | Standard desktop selection, rename, arrow, hold and Escape observed | Tab changes, multiple windows and focus races pending |
-| Desktop and Everything 1.5 | [Selection code](../src/windows/selection.rs) and unit coverage | Installed provider and actual focus required |
-| Open and Save dialogs | Detected only | Decline without injecting keystrokes |
+| Desktop and Everything 1.5 | [Selection code](../src/windows/selection.rs) and unit coverage | Desktop verified on build 26300. Everything still needs live provider verification |
+| Open and Save dialogs | Windows 11 build 26300, x64 portable, matching elevation, local alpha.txt observed in both dialogs | Requires a focused selected item and an exact accessible path. Other OS, package and privilege combinations remain unverified. |
 | Other file managers | [Provider backlog](parity.md#host-and-shell-backlog) | No support claim |
 | Elevation | Embedded manifest requests asInvoker with uiAccess false. Probe ran without admin token. | Same session and integrity level are the baseline. Elevated targets, secure desktops and cross-session input are outside the verified path. |
 | DPI | Embedded PerMonitorV2 and long-path opt-in. [Preview](../src/windows/preview.rs) handles DPI changes. | Two 1920 × 1080 monitors were present. Mixed scaling, transitions at 100%, 150% and 200%, restore and Snap remain pending. |

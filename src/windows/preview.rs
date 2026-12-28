@@ -344,6 +344,36 @@ impl PreviewWindow {
         Ok(window)
     }
 
+    pub fn activate_interactive(&self, origin: isize) {
+        let hwnd = self.state.hwnd.get();
+        if hwnd.is_null() {
+            return;
+        }
+        // SAFETY: only the UI owner activates this live preview. Never take
+        // focus from a window that replaced the original foreground.
+        unsafe {
+            let previous = GetForegroundWindow();
+            if previous != hwnd && previous as isize == origin && !previous.is_null() {
+                SetForegroundWindow(hwnd);
+                // The shell can still own keyboard input after asynchronous loading.
+                // Share its input queue only for activation, never while waiting for input.
+                if GetForegroundWindow() == previous {
+                    use windows_sys::Win32::System::Threading::AttachThreadInput;
+                    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
+                    let other = GetWindowThreadProcessId(previous, null_mut());
+                    let current = GetCurrentThreadId();
+                    if other != 0 && other != current && AttachThreadInput(current, other, 1) != 0 {
+                        if GetForegroundWindow() == previous {
+                            SetForegroundWindow(hwnd);
+                            SetActiveWindow(hwnd);
+                        }
+                        AttachThreadInput(current, other, 0);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn hwnd(&self) -> isize {
         self.state.hwnd.get() as isize
     }
@@ -769,6 +799,10 @@ unsafe extern "system" fn window_proc(
             }
             WM_CLOSE => {
                 emit(state, PreviewEvent::Close);
+                return 0;
+            }
+            WM_SETFOCUS if state.grid.borrow().is_some() => {
+                grid::focus_list(state);
                 return 0;
             }
             WM_SETFOCUS if state.prompt.get().is_some() => {

@@ -27,11 +27,22 @@ use windows_sys::Win32::UI::Controls::{
     LVIS_FOCUSED, LVIS_SELECTED, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVNI_FOCUSED, LVNI_SELECTED,
 };
 
+mod adapters;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ShellKind {
+    Accessible {
+        provider: adapters::Provider,
+        focus: isize,
+    },
     Desktop,
-    Explorer { tab: Option<isize> },
-    Everything { list: isize, caption: isize },
+    Explorer {
+        tab: Option<isize>,
+    },
+    Everything {
+        list: isize,
+        caption: isize,
+    },
 }
 
 /// The foreground shell provider and active view captured before queuing selection work.
@@ -63,9 +74,6 @@ pub fn capture_origin(origin: isize) -> Option<ShellOrigin> {
         let is_explorer = class_matches(class, &["CabinetWClass", "ExploreWClass"]);
         let is_desktop = class_matches(class, &["WorkerW", "Progman"]);
         let is_everything = class_matches(class, &["EVERYTHING", "EVERYTHING_(1.5a)"]);
-        if !(is_explorer || is_desktop || is_everything) {
-            return None;
-        }
 
         let mut process_id = 0;
         let thread_id = GetWindowThreadProcessId(hwnd, Some(&mut process_id));
@@ -91,11 +99,27 @@ pub fn capture_origin(origin: isize) -> Option<ShellOrigin> {
         } else if is_desktop {
             child_window(hwnd, None, w!("SHELLDLL_DefView"))?;
             ShellKind::Desktop
-        } else {
-            let caption = everything_caption(hwnd, info.hwndFocus, process_id)?;
+        } else if class_matches(class, &["SysListView32"]) && {
+            use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+            let root = GetAncestor(hwnd, GA_ROOT);
+            has_class(root, &["Progman", "WorkerW"])
+                && local_child_window(root, w!("SHELLDLL_DefView"), process_id)
+                    .and_then(|view| local_child_window(view, w!("SysListView32"), process_id))
+                    == Some(hwnd)
+        } {
+            ShellKind::Desktop
+        } else if is_everything
+            && let Some(caption) = everything_caption(hwnd, info.hwndFocus, process_id)
+        {
             ShellKind::Everything {
                 list: info.hwndFocus.0 as isize,
                 caption: caption.0 as isize,
+            }
+        } else {
+            let provider = adapters::probe(hwnd, info.hwndFocus, process_id, class)?;
+            ShellKind::Accessible {
+                provider,
+                focus: info.hwndFocus.0 as isize,
             }
         };
 
@@ -108,7 +132,7 @@ pub fn capture_origin(origin: isize) -> Option<ShellOrigin> {
     }
 }
 
-/// Detects the native file-dialog signature without treating it as a selectable provider.
+/// Detects the native file-dialog signature before probing for a focused list item.
 pub fn is_native_file_dialog_candidate(origin: isize) -> bool {
     let hwnd = HWND(origin as _);
     // Both HWNDs must belong to the foreground dialog during this read-only capability check.
@@ -124,32 +148,61 @@ pub fn is_native_file_dialog_candidate(origin: isize) -> bool {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum SelectedItem {
+    File(PathBuf),
+    Folder(PathBuf),
+    Namespace(PathBuf),
+    Unavailable(PathBuf),
+}
+
+impl SelectedItem {
+    fn classify(path: PathBuf) -> Self {
+        if super::is_virtual(&path) {
+            return Self::Namespace(path);
+        }
+        // Rust supplies extended-length syntax when necessary. Do not read file contents.
+        match path.symlink_metadata() {
+            Err(_) => Self::Unavailable(path),
+            Ok(meta) if meta.is_dir() => Self::Folder(path),
+            Ok(_) => Self::File(path),
+        }
+    }
+    pub fn into_path(self) -> PathBuf {
+        match self {
+            Self::File(p) | Self::Folder(p) | Self::Namespace(p) | Self::Unavailable(p) => p,
+        }
+    }
+}
+
 /// Resolves the first selected item in a previously captured view on a COM STA.
-/// A lost or superseded origin is treated as an empty selection.
-pub fn resolve_captured(origin: ShellOrigin) -> io::Result<Vec<PathBuf>> {
+/// Discard superseded results without toggling an existing preview.
+pub fn resolve_captured(origin: ShellOrigin) -> io::Result<Option<SelectedItem>> {
     if capture_origin(origin.hwnd) != Some(origin) {
-        return Ok(Vec::new());
+        return Err(io::Error::other("selection origin changed"));
     }
 
     let selection = match origin.kind {
+        ShellKind::Accessible { provider, .. } => Ok(Some(SelectedItem::classify(
+            adapters::resolve(origin, provider)
+                .ok_or_else(|| io::Error::other("unverified provider selection"))?,
+        ))),
         ShellKind::Everything { list, caption } => {
-            Ok(everything_path(HWND(list as _), HWND(caption as _)))
+            Ok(everything_path(HWND(list as _), HWND(caption as _)).map(SelectedItem::classify))
         }
         ShellKind::Desktop => resolve_view(|shell| desktop_view(shell).map(Some)),
         ShellKind::Explorer { tab } => resolve_view(|shell| explorer_view(shell, origin.hwnd, tab)),
     };
+    let item = selection.map_err(io::Error::other)?;
     if capture_origin(origin.hwnd) != Some(origin) {
-        return Ok(Vec::new());
+        return Err(io::Error::other("selection origin changed"));
     }
-
-    selection
-        .map(|path| path.into_iter().collect())
-        .map_err(io::Error::other)
+    Ok(item)
 }
 
 fn resolve_view(
     find_view: impl FnOnce(&IShellWindows) -> WindowsResult<Option<IShellView>>,
-) -> WindowsResult<Option<PathBuf>> {
+) -> WindowsResult<Option<SelectedItem>> {
     // The caller owns the apartment. All interface pointers are used and released on it.
     unsafe {
         let shell: IShellWindows = CoCreateInstance(
@@ -160,30 +213,46 @@ fn resolve_view(
         let Some(view) = find_view(&shell)? else {
             return Ok(None);
         };
-        let items = match view.cast::<IFolderView2>() {
-            Ok(view) => view.GetSelection(false)?,
+        let selected = || match view.cast::<IFolderView2>() {
+            Ok(view) => view.GetSelection(false),
             Err(_) => {
                 let selection: IDataObject = view.GetItemObject(SVGIO_SELECTION)?;
-                SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(&selection)?
+                SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(&selection)
             }
         };
 
+        let items = selected()?;
         if items.GetCount()? == 0 {
             return Ok(None);
         }
 
         // Upstream takes the first item on multi-select. Resolve paths only for this item.
         let item = items.GetItemAt(0)?;
-        if let Ok(Some(path)) = item_name(&item, SIGDN_FILESYSPATH) {
-            return Ok(Some(follow_shortcut(&path).unwrap_or(path)));
+        let path = if let Ok(Some(path)) = item_name(&item, SIGDN_FILESYSPATH) {
+            Some(follow_shortcut(&path).unwrap_or(path))
+        } else {
+            let name = item_name(&item, SIGDN_DESKTOPABSOLUTEPARSING)?;
+            name.filter(|name| {
+                name.as_os_str()
+                    .encode_wide()
+                    .take(3)
+                    .eq("::{".encode_utf16())
+            })
+        };
+        let path = path.map(SelectedItem::classify);
+        // A tab can keep the same HWND while the first selected item changes.
+        let latest = selected()?;
+        if latest.GetCount()? == 0
+            || item.Compare(
+                &latest.GetItemAt(0)?,
+                windows::Win32::UI::Shell::SICHINT_CANONICAL.0 as u32,
+            )? != 0
+        {
+            return Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_ABORT,
+            ));
         }
-        let name = item_name(&item, SIGDN_DESKTOPABSOLUTEPARSING)?;
-        Ok(name.filter(|name| {
-            name.as_os_str()
-                .encode_wide()
-                .take(3)
-                .eq("::{".encode_utf16())
-        }))
+        Ok(path)
     }
 }
 
@@ -288,6 +357,10 @@ fn follow_shortcut(path: &Path) -> Option<PathBuf> {
         return None;
     }
 
+    use std::os::windows::fs::MetadataExt;
+    if super::work::online_only(path.symlink_metadata().ok()?.file_attributes()) {
+        return None;
+    }
     let filename: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // Read the stored target. Do not resolve, open or run the shortcut.
     unsafe {
@@ -494,5 +567,58 @@ mod tests {
             existing_filesystem_path(&missing.as_os_str().encode_wide().collect::<Vec<_>>())
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+    #[test]
+    fn long_zero_byte_renamed_and_deleted_items() {
+        let root = std::env::temp_dir().join(format!("rql-long-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("a".repeat(145)).join("b".repeat(145));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("empty.txt");
+        std::fs::write(&file, []).unwrap();
+        assert_eq!(
+            SelectedItem::classify(dir.clone()),
+            SelectedItem::Folder(dir.clone())
+        );
+        assert_eq!(
+            SelectedItem::classify(file.clone()),
+            SelectedItem::File(file.clone())
+        );
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 0);
+        let new = dir.join("renamed.txt");
+        std::fs::rename(&file, &new).unwrap();
+        assert_eq!(
+            SelectedItem::classify(file.clone()),
+            SelectedItem::Unavailable(file)
+        );
+        std::fs::remove_file(&new).unwrap();
+        assert_eq!(
+            SelectedItem::classify(new.clone()),
+            SelectedItem::Unavailable(new)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn namespace_unc_and_verbatim_paths_preserve_identity() {
+        let name = PathBuf::from("::{645FF040-5081-101B-9F08-00AA002F954E}");
+        assert_eq!(
+            SelectedItem::classify(name.clone()),
+            SelectedItem::Namespace(name)
+        );
+        for name in [
+            r"\\server\share\item",
+            r"\\?\UNC\server\share\item",
+            r"\\?\D:\test",
+        ] {
+            assert_eq!(
+                super::super::safe_path(Path::new(name)).unwrap(),
+                Path::new(name)
+            );
+        }
     }
 }

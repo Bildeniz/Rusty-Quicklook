@@ -76,10 +76,13 @@ pub enum Work {
     CheckDirectory(u64, PathBuf),
 }
 
+struct Selector {
+    sender: SyncSender<(u64, selection::ShellOrigin)>,
+    ready: Arc<OwnedHandle>,
+    thread: JoinHandle<()>,
+}
 pub struct Workers {
-    select: Option<SyncSender<(u64, selection::ShellOrigin)>>,
-    select_event: Arc<OwnedHandle>,
-    selector: Option<JoinHandle<()>>,
+    selector: Option<Selector>,
     events: WakeSender,
     queue: VecDeque<Work>,
     next_worker: u64,
@@ -137,7 +140,7 @@ impl Pending {
 }
 
 impl Workers {
-    pub fn start(events: WakeSender) -> io::Result<Self> {
+    fn spawn_selector(events: &WakeSender) -> io::Result<Selector> {
         let (select, select_rx) = mpsc::sync_channel(8);
         // SAFETY: creates a private auto-reset event owned by this process.
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
@@ -151,10 +154,16 @@ impl Workers {
         let selector = thread::Builder::new()
             .name("quicklook-shell-sta".into())
             .spawn(move || select_loop(select_rx, ready_event, selection_events))?;
+        Ok(Selector {
+            sender: select,
+            ready: select_event,
+            thread: selector,
+        })
+    }
+
+    pub fn start(events: WakeSender) -> io::Result<Self> {
         let mut workers = Self {
-            select: Some(select),
-            select_event,
-            selector: Some(selector),
+            selector: Some(Self::spawn_selector(&events)?),
             events,
             queue: VecDeque::new(),
             next_worker: 0,
@@ -198,17 +207,40 @@ impl Workers {
         Ok(())
     }
 
-    pub fn select(&self, id: u64, origin: selection::ShellOrigin) -> bool {
-        if self
-            .select
-            .as_ref()
-            .is_some_and(|queue| queue.try_send((id, origin)).is_ok())
-        {
-            // SAFETY: the event remains live on both sides until the worker exits.
-            unsafe { SetEvent(self.select_event.as_raw_handle()) != 0 }
-        } else {
-            false
+    fn retire_selector(&mut self) {
+        if let Some(old) = self.selector.take() {
+            drop(old.sender);
+            // SAFETY: both handles belong to the retired STA. COM cleanup stays on it.
+            unsafe {
+                CancelSynchronousIo(old.thread.as_raw_handle());
+                SetEvent(old.ready.as_raw_handle());
+            }
+            self.retiring.push(old.thread);
         }
+    }
+
+    pub fn replace_stalled_selector(&mut self) -> bool {
+        self.retiring.retain(|worker| !worker.is_finished());
+        if self.retiring.len() >= RENDERERS {
+            return false;
+        }
+        let Ok(next) = Self::spawn_selector(&self.events) else {
+            return false;
+        };
+        self.retire_selector();
+        self.selector = Some(next);
+        true
+    }
+
+    pub fn select(&self, id: u64, origin: selection::ShellOrigin) -> bool {
+        let Some(lane) = &self.selector else {
+            return false;
+        };
+        if lane.sender.try_send((id, origin)).is_err() {
+            return false;
+        }
+        // SAFETY: the event remains live on both sides until the worker exits.
+        unsafe { SetEvent(lane.ready.as_raw_handle()) != 0 }
     }
 
     pub fn render(&mut self, job: Work) -> bool {
@@ -288,9 +320,7 @@ impl Workers {
 
 impl Drop for Workers {
     fn drop(&mut self) {
-        self.select.take();
-        // SAFETY: wake the selector so it can observe the disconnected queue.
-        unsafe { SetEvent(self.select_event.as_raw_handle()) };
+        self.retire_selector();
         self.queue.clear();
         for renderer in self.renderers.drain(..) {
             if let Some((_, Pending::Load(_, cancel))) = renderer.active {
@@ -298,7 +328,7 @@ impl Drop for Workers {
             }
             self.retiring.push(renderer.thread);
         }
-        self.retiring.extend(self.selector.take());
+
         // Let a cancelled dedicated worker drain and delete its staging copy
         // before the resident instance hands off to a subsequent process.
         let deadline = Instant::now() + Duration::from_millis(1500);
@@ -348,8 +378,7 @@ fn select_loop(
                     id = new_id;
                     origin = new_origin;
                 }
-                let result =
-                    selection::resolve_captured(origin).map(|paths| paths.into_iter().next());
+                let result = selection::resolve_captured(origin);
                 let _ = events.send(Event::Selection(id, result));
             }
             Err(mpsc::TryRecvError::Empty) => {
@@ -683,7 +712,7 @@ fn inspect(
     }
 }
 
-fn online_only(attributes: u32) -> bool {
+pub(super) fn online_only(attributes: u32) -> bool {
     attributes
         & (FILE_ATTRIBUTE_OFFLINE
             | FILE_ATTRIBUTE_RECALL_ON_OPEN
@@ -877,6 +906,37 @@ mod tests {
         ] {
             assert!(online_only(flag));
         }
+    }
+
+    #[test]
+    fn selector_rotation_is_bounded_and_preserves_a_live_lane() {
+        let (reliable, _rx) = mpsc::channel();
+        let (input, _keys) = mpsc::sync_channel(2);
+        let mut workers = Workers::start(WakeSender {
+            thread: 0,
+            reliable,
+            input,
+            wake_posted: Arc::new(AtomicBool::new(true)),
+            input_overflow: Arc::new(AtomicBool::new(false)),
+        })
+        .unwrap();
+        let original = workers.selector.as_ref().unwrap().thread.thread().id();
+        assert!(workers.replace_stalled_selector());
+        let current = workers.selector.as_ref().unwrap().thread.thread().id();
+        assert_ne!(original, current);
+        let (release, wait) = mpsc::channel::<()>();
+        let (release2, wait2) = mpsc::channel::<()>();
+        for queue in [wait, wait2] {
+            workers.retiring.push(thread::spawn(move || {
+                let _ = queue.recv();
+            }));
+        }
+        assert!(!workers.replace_stalled_selector());
+        assert_eq!(
+            workers.selector.as_ref().unwrap().thread.thread().id(),
+            current
+        );
+        drop((release, release2));
     }
 
     #[test]

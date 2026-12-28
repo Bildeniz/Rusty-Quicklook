@@ -23,6 +23,14 @@ use windows_sys::Win32::{
     },
 };
 
+// The hook and the UI thread share only this counter. A reset establishes a
+// boundary even when reliable session messages overtake the bounded input queue.
+pub(super) fn next_sequence() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 const REPLAY_MARKER: usize = 0x516c_5277;
 thread_local! { static SINK: RefCell<Option<WakeSender>> = const { RefCell::new(None) }; }
 
@@ -114,7 +122,7 @@ unsafe extern "system" fn callback(code: i32, message: WPARAM, data: LPARAM) -> 
             };
             SINK.with(|slot| {
                 if let Some(sink) = slot.borrow().as_ref() {
-                    let _ = sink.send(Event::Key(event));
+                    let _ = sink.send(Event::Key(next_sequence(), event));
                 }
             });
         }

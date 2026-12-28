@@ -363,3 +363,34 @@ fn raw(handle: &OwnedHandle) -> HANDLE {
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stalled_peer_does_not_delay_shutdown_or_next_instance() {
+        let scope = std::env::temp_dir().join(format!("rql-stalled-{}", std::process::id()));
+        let owner = Instance::get(Some(&scope)).unwrap();
+        assert!(owner.primary);
+        let listener = owner.listen(|_| panic!("no frame supplied")).unwrap();
+        let _peer = owned(unsafe {
+            CreateFileW(
+                owner.endpoint.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                null_mut(),
+            )
+        })
+        .unwrap();
+        thread::sleep(Duration::from_millis(40));
+        let start = Instant::now();
+        drop(listener);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(!Instance::get(Some(&scope)).unwrap().primary);
+        drop(owner);
+        assert!(Instance::get(Some(&scope)).unwrap().primary);
+    }
+}

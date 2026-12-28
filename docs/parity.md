@@ -8,7 +8,7 @@ Each row links a [fixture case](../scripts/reference-smoke-cases.json) to its ow
 
 | Case | Input | Matched result | Owner and remaining gap |
 |---|---|---|---|
-| SEL-EXPLORER-01 | alpha.txt, Space, Escape | Visible text, Explorer focus, selection retained after close | P1-04, multiple tabs pending |
+| SEL-EXPLORER-01 | alpha.txt, Space, Escape | Visible text, Explorer focus, selection retained after close | P1-04, subsequent Rust tab replay passed |
 | SEL-EXPLORER-02 | alpha.txt to beta.txt | One preview shows beta | P2-01, rapid switching pending |
 | INPUT-EDIT-01 | Rename alpha.txt | Space enters text without opening a preview | P1-03 |
 | INPUT-HOLD-01 | Hold Space on alpha.txt | Opens during hold and closes on release in separate checks | P1-03, upstream differed after rename |
@@ -44,9 +44,9 @@ These are acceptance targets. Only the first section records paired desktop obse
 
 | Area | Evidence or gap | Acceptance case | Owner |
 |---|---|---|---|
-| Desktop | Provider implemented | Space previews the focused desktop item only | P1-04 |
+| Desktop | Rust desktop replay passed | Space previews the focused desktop item only | P1-04 |
 | Everything 1.5 | Live provider pending | Selected result path matches preview | P1-05 |
-| Common dialogs | Selection unavailable | Preview one selected file without submitting the dialog | P1-05 |
+| Common dialogs | Rust x64 Open and Save observed | Preview one selected file without submitting the dialog | P1-05 |
 | Pin | Rust smoke | Pinned item survives a new selection | P2-03 |
 | Always on top | Intentional default difference | New window stays above Explorer and honors saved opt-out | P2-03 |
 | Reload | Rust smoke | File change refreshes only its owning window | P2-04 |
@@ -91,7 +91,7 @@ Each generated case inherits the Windows 11 x64 scope above. Use the named input
 | TextSyntax | Expected keyword and comment styles for the token | Generic text is insufficient evidence |
 | ImageViewer | Known pixels, aspect ratio and frame order where animated | RAW previews can be embedded |
 | ArchiveViewer | Both a root entry and a nested name without extraction | Signature checks apply to Thumbs.db and PAK |
-| CsvViewer | Expected quoted fields and row count under the chosen delimiter | CSV-01 and CSV-02 open |
+| CsvViewer | Expected quoted fields and row count under the chosen delimiter | CSV-01 replay passed, CSV-02 open |
 | MarkdownViewer | Rendered heading, code or diagram from the relevant dialect | Dialect coverage partial |
 | HtmlViewer | Expected safe text and local assets with network policy enforced | URL and archive routes need separate evidence |
 | PDFViewer | Expected page text, count and orientation | Encrypted route has Rust-only evidence |
@@ -125,20 +125,20 @@ Code indicates a Rust path exists. Pending means paired evidence is missing. Eac
 | F5 | Code | Reload applies only to the current generation | P1-03 |
 | F11 | Code | Restore returns the original bounds | P2-03 |
 | Search edit | Pending | Typing leaves selection and preview untouched | P1-03 |
-| Two Explorer windows | Pending | Only the triggering window supplies the path | P1-04 |
-| Explorer tab switch | Pending | Reject the previous tab's late result | P1-04 |
-| Everything legacy | Provider pending | Selection resolved without losing clipboard contents | P1-05 |
-| Directory Opus | Provider pending | Resolve focused pane only | P1-05 |
-| MultiCommander | Provider pending | Resolve active item in the focused pane | P1-05 |
-| Internet Download Manager | Provider pending | Resolve selected completed local download | P1-05 |
-| File Pilot | Provider pending | Preview selected file and preserve clipboard contents | P1-05 |
-| DeskBox | Provider pending | Selected local item matches preview | P1-05 |
+| Two Explorer windows | Rust replay, shared and separate processes | Only the triggering window supplies the path | P1-04 |
+| Explorer tab switch | Rust replay, shared HWND | Reject the previous tab's late result | P1-04 |
+| Everything legacy | Conditional UI Automation, live provider pending | Selection resolved without losing clipboard contents | P1-05 |
+| Directory Opus | Conditional UI Automation, live provider pending | Resolve focused pane only | P1-05 |
+| MultiCommander | Conditional UI Automation, live provider pending | Resolve active item in the focused pane | P1-05 |
+| Internet Download Manager | Conditional UI Automation, live provider pending | Resolve selected completed local download | P1-05 |
+| File Pilot | Conditional UI Automation, live provider pending | Preview selected file and preserve clipboard contents | P1-05 |
+| DeskBox | Conditional UI Automation, live provider pending | Selected local item matches preview | P1-05 |
 | Shortcut | Pending | Resolve target or report missing target safely | P1-06 |
 | Offline cloud file | Pending | No silent download before explicit action | P1-06 |
 | UNC | Pending | Close remains responsive on disconnect | P1-06 |
 | Removable storage | Pending | Eject during load leaves no stale preview | P1-06 |
 | Lock and resume | Code | Ignore selection from the prior session | P1-07 |
-| Explorer restart | Code | Exactly one tray icon returns | P1-07 |
+| Explorer restart | Icon loss and TaskbarCreated replay passed, live shell restart pending | Exactly one tray icon returns | P1-07 |
 | Tray restart | Code | Old resident exits and one replacement remains | P1-07 |
 | Startup registration | Code | Enable and remove one user registration | P1-07 |
 | Update check | Partial | Distinguish offline, current and newer versions | P7-04 |
@@ -282,3 +282,17 @@ Windows 11 x64 portable is the observed baseline. These rows supplement the desk
 | Portable storage | Isolated writable and read-only folders | Resolve settings deterministically without corrupting user data | P2-04 |
 | Per-user startup | Fresh user profile | Exactly one resident after sign-in | P1-07 |
 | First launch | Fresh and returning profiles | Show the English tour once and permit reopening | P7-06 |
+
+## P1 provider differences
+
+The pinned [README](https://github.com/QL-Win/QuickLook/blob/cabea8c240788cc28d89c8b419271fd2d8770444/README.md) lists Total Commander and xplorer². Neither has a dedicated case in the pinned [native dispatcher](https://github.com/QL-Win/QuickLook/blob/cabea8c240788cc28d89c8b419271fd2d8770444/QuickLook.Native/QuickLook.Native32/Shell32.cpp). Rust makes no support claim for those two applications.
+
+| Provider | Upstream route | Rust portable x64 scope |
+|---|---|---|
+| Everything | Focused result caption or legacy clipboard | 1.5 caption with stable focused index. Other versions require an accessible absolute path. |
+| Directory Opus and MultiCommander | Vendor window messages | Executable and window class probes with a selected accessible path. No vendor IPC parity established. |
+| Internet Download Manager | Selected row and configured download locations | Requires an absolute path. Does not infer a download directory from a file extension. |
+| File Pilot and DeskBox | Clipboard and UI Automation respectively | Process-specific checks and selected accessible paths. Clipboard remains untouched. |
+| Open and Save | Native dialog integration with package restrictions | Read-only UI Automation. Selected item and local breadcrumb verified on a standard desktop. |
+
+All vendor UI Automation routes are experimental. A legacy accessibility value is eligible only when its existing absolute path agrees with the selected filename. They reject missing selection patterns, changed focus and elevation mismatches. Recognition of an executable alone does not establish support for a vendor build. See [host verification](../progress.md#p1-host-verification).

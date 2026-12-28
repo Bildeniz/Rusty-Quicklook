@@ -17,6 +17,7 @@ pub enum Command {
     Quit,
     Settings,
     ReloadSettings,
+    ShowTray,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -73,6 +74,7 @@ impl Request {
             9 => Command::Quit,
             10 => Command::Settings,
             11 => Command::ReloadSettings,
+            12 => Command::ShowTray,
             _ => return Err(invalid("unknown control command")),
         };
         if frame[2] & !3 != 0 || frame[3] != 0 {

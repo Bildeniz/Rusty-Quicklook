@@ -24,7 +24,8 @@ use windows_sys::Win32::{
             OPENFILENAMEW,
         },
         Shell::{
-            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+            Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
             AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -40,13 +41,16 @@ use windows_sys::Win32::{
 
 const TRAY_NOTIFY: u32 = WM_APP + 11;
 const TIMER_ID: usize = 1;
+const RETRY_ID: usize = 2;
 pub const CHOOSE: usize = 1;
 pub const SETTINGS: usize = 2;
 pub const STARTUP: usize = 3;
 pub const AUTO_RELOAD: usize = 4;
 pub const CLOSE_ON_FOCUS: usize = 5;
 pub const TOPMOST: usize = 6;
-pub const UPDATES: usize = 7;
+pub const ABOUT: usize = 7;
+pub const RELEASES: usize = 12;
+pub const HIDE: usize = 13;
 pub const RESTART: usize = 8;
 pub const QUIT: usize = 9;
 pub const MUTE_VIDEOS: usize = 11;
@@ -112,6 +116,9 @@ impl Tray {
     }
 
     pub fn show_icon(&mut self, visible: bool) {
+        unsafe {
+            KillTimer(self.hwnd, RETRY_ID);
+        }
         if visible == self.icon_added {
             return;
         }
@@ -127,7 +134,18 @@ impl Tray {
         // SAFETY: NOTIFYICONDATAW refers to a live tray owner and valid shared icon.
         let succeeded =
             unsafe { Shell_NotifyIconW(if visible { NIM_ADD } else { NIM_DELETE }, &data) != 0 };
-        self.icon_added = visible && succeeded;
+        // A redundant TaskbarCreated broadcast can leave the original icon in place.
+        let succeeded =
+            succeeded || (visible && unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 });
+        if succeeded {
+            self.icon_added = visible;
+        }
+        // Explorer may announce the taskbar before its notification area is ready.
+        if visible && !succeeded {
+            unsafe {
+                SetTimer(self.hwnd, RETRY_ID, 2000, None);
+            }
+        }
     }
 
     pub fn recreate(&mut self, visible: bool) {
@@ -212,7 +230,14 @@ impl Tray {
             "Start videos muted",
             settings.mute_videos,
         );
-        item(menu, UPDATES, "About and updates", false);
+        item(menu, ABOUT, "About and selection support", false);
+        item(menu, RELEASES, "Check for updates on GitHub", false);
+        item(
+            menu,
+            HIDE,
+            "Hide tray icon (restore with --show-tray)",
+            false,
+        );
         // SAFETY: separator parameters have no data.
         unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, null()) };
         item(menu, RESTART, "Restart", false);
@@ -277,6 +302,10 @@ unsafe extern "system" fn window_proc(
             let event = match message {
                 TRAY_NOTIFY if lparam as u32 == WM_RBUTTONUP => Some(Event::TrayMenu),
                 TRAY_NOTIFY if lparam as u32 == WM_LBUTTONUP => Some(Event::TrayAction(CHOOSE)),
+                WM_TIMER if wparam == RETRY_ID => {
+                    KillTimer(hwnd, RETRY_ID);
+                    Some(Event::RetryTray)
+                }
                 WM_TIMER if wparam == TIMER_ID => Some(Event::Tick),
                 WM_ENDSESSION if wparam != 0 => Some(Event::Exit),
                 WM_QUERYENDSESSION => return 1,
