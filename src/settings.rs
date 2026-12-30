@@ -95,6 +95,77 @@ impl Default for Settings {
 }
 
 impl Settings {
+    fn validate(&self) -> io::Result<()> {
+        use crate::{
+            sdk::Manifest,
+            viewer::{Format, ProbeLimits},
+        };
+        let invalid = |reason| io::Error::new(io::ErrorKind::InvalidData, reason);
+        if self.viewers.len() > 64 || self.trusted_manifests.len() > 32 {
+            return Err(invalid("too many viewer entries"));
+        }
+        for (id, hash) in &self.trusted_manifests {
+            if !Manifest::valid_id(id)
+                || hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return Err(invalid("invalid plugin identifier or SHA-256 digest"));
+            }
+        }
+        for (id, config) in &self.viewers {
+            if !Manifest::valid_id(id.strip_prefix("builtin.").unwrap_or(id)) {
+                return Err(invalid("invalid viewer identifier"));
+            }
+            if let Some(formats) = &config.formats {
+                if formats.len() > 64 {
+                    return Err(invalid("too many viewer formats"));
+                }
+                for format in formats {
+                    let ok = match format {
+                        Format::Extension(ext) => {
+                            Manifest::input_extension(ext.strip_prefix('.').unwrap_or(ext))
+                                .is_some()
+                        }
+                        Format::FileName(name) => {
+                            !name.is_empty()
+                                && !name.contains(['/', '\\', '\0', ':'])
+                                && name != "."
+                                && name != ".."
+                        }
+                        Format::Signature { offset, bytes } => {
+                            !bytes.is_empty()
+                                && offset
+                                    .checked_add(bytes.len())
+                                    .is_some_and(|end| end <= ProbeLimits::default().max_bytes)
+                        }
+                        _ => true,
+                    };
+                    if !ok {
+                        return Err(invalid("invalid viewer format"));
+                    }
+                }
+            }
+        }
+        for entry in self
+            .extension_allowlist
+            .iter()
+            .chain(&self.extension_blocklist)
+        {
+            for value in entry
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if normalized(&[value.to_owned()]).is_empty() {
+                    return Err(invalid("invalid extension filter"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn read(path: &Path) -> io::Result<Self> {
         let file = match File::open(path) {
             Ok(file) => file,
@@ -117,18 +188,14 @@ impl Settings {
                 "unsupported settings schema",
             ));
         }
-        if settings.viewers.len() > 64 || settings.trusted_manifests.len() > 32 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "too many viewer entries",
-            ));
-        }
+        settings.validate()?;
         settings.extension_allowlist = normalized(&settings.extension_allowlist);
         settings.extension_blocklist = normalized(&settings.extension_blocklist);
         Ok(settings)
     }
 
     pub fn write(&self, path: &Path) -> io::Result<()> {
+        self.validate()?;
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -149,7 +216,7 @@ impl Settings {
             versioned.extension_allowlist = normalized(&versioned.extension_allowlist);
             versioned.extension_blocklist = normalized(&versioned.extension_blocklist);
             let data = serde_json::to_vec_pretty(&versioned)?;
-            if data.len() as u64 > MAX_BYTES {
+            if data.len() as u64 >= MAX_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "settings exceed the size limit",
@@ -264,6 +331,20 @@ mod tests {
         let settings = Settings::default();
         assert!(!settings.allows_file(Path::new("video.INSV")));
         assert!(settings.allows_file(Path::new("README")));
+    }
+
+    #[test]
+    fn invalid_filters_and_viewer_overrides_fail_before_commit() {
+        for raw in [
+            r#"{"extension_allowlist":["../bad"]}"#,
+            r#"{"trusted_manifests":{"fixture.echo":"invalid"}}"#,
+            r#"{"viewers":{"../name":{}}}"#,
+            r#"{"viewers":{"builtin.text":{"formats":[{"kind":"extension","value":"../txt"}]}}}"#,
+        ] {
+            let value: Settings = serde_json::from_str(raw).unwrap();
+            assert!(value.validate().is_err(), "{raw}");
+        }
+        Settings::default().validate().unwrap();
     }
 
     #[test]

@@ -144,11 +144,11 @@ Code indicates a Rust path exists. Pending means paired evidence is missing. Eac
 | Update check | Partial | Distinguish offline, current and newer versions | P7-04 |
 | Monitor change | Pending | Restore inside the correct work area at new DPI | P2-02 |
 | Resize | Partial | Preserve manual dimensions and image ratio | P2-02 |
-| Snap and maximize | Pending | Restore returns prior placement | P2-03 |
+| Snap and maximize | Native hit test and restore passed on one display | Restore returns prior placement | P2-03 |
 | Open With | Code | One chooser targets the current path | P2-03 |
 | Copy path | Code | Clipboard contains the selected path with correct quoting | P2-03 |
 | Share | Code | Owned dialog keeps the correct preview alive | P2-03 |
-| Drag out | Pending | Drop resolves to the intended source item | P2-03 |
+| Drag out | Filename copy to Explorer passed | Drop resolves to the intended source item | P2-03 |
 | Menu actions | Code | Discard callbacks after a selection change | P2-03 |
 | Accessibility | Pending | Named controls and visible keyboard focus | P2-05 |
 | Localization | Later | English fallback remains available | P2-05 |
@@ -170,7 +170,7 @@ Code indicates a Rust path exists. Pending means paired evidence is missing. Eac
 | Forget | Code | Detach the current preview from selection changes | P2-03 |
 | Quit | Rust smoke | Exit cleanly and release ownership | P1-02 |
 | Settings | Code | Open the correct configuration target | P2-04 |
-| ReloadSettings | Code | Publish valid settings atomically | P2-04 |
+| ReloadSettings | Invalid reload and atomic replacement replay passed | Publish valid settings atomically | P2-04 |
 | Initialize | Rust tests | Reject a failing viewer without losing fallback | P3-01 |
 | Probe | Rust tests | Decline or error advances to next candidate | P3-01 |
 | Priority | Rust tests | Stable winner for equal scores | P3-02 |

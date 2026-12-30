@@ -143,6 +143,7 @@ struct Window {
     cancel: Arc<AtomicBool>,
     stamp: Option<Stamp>,
     checking: bool,
+    pending_stamp: Option<Option<Stamp>>,
     started: Instant,
     share: Option<share::ShareRequest>,
 }
@@ -157,6 +158,7 @@ impl Drop for Window {
 const SELECTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct SelectionRequest {
+    _lifetime: Arc<()>,
     started: Instant,
     id: u64,
     hwnd: isize,
@@ -194,6 +196,7 @@ struct App {
     previews: mpsc::Sender<PreviewEvent>,
     selection: Option<SelectionRequest>,
     selection_id: u64,
+    poll_pause: Option<(selection::ShellOrigin, Instant)>,
     directory_request: Option<DirectoryRequest>,
     directory_id: u64,
     hold_origin: Option<isize>,
@@ -311,6 +314,7 @@ pub fn run() -> io::Result<()> {
         previews,
         selection: None,
         selection_id: 0,
+        poll_pause: None,
         directory_request: None,
         directory_id: 0,
         hold_origin: None,
@@ -319,7 +323,8 @@ pub fn run() -> io::Result<()> {
         exit: false,
     };
     app.log("resident_ready", None, None);
-    if warning.is_some() {
+    if let Some(error) = warning {
+        eprintln!("Settings unavailable. Using defaults. {error}");
         app.log("settings_recovery", None, None);
     }
     if hook.is_err() {
@@ -489,7 +494,9 @@ impl App {
                     && let Some(window) = self.windows.get_mut(&request.window)
                 {
                     window.checking = false;
-                    if window.stamp != stamp {
+                    if self.settings.auto_reload
+                        && confirmed_change(&mut window.pending_stamp, window.stamp, stamp)
+                    {
                         self.reload(request.window);
                     }
                 }
@@ -526,6 +533,7 @@ impl App {
                 self.selection = None;
                 self.directory_request = None;
                 self.hold_origin = None;
+                self.poll_pause = None;
                 self.keyboard.reset_before(keyboard::next_sequence());
             }
             Event::Exit => self.exit = true,
@@ -714,15 +722,24 @@ impl App {
             }
             return false;
         };
+        if background
+            && self
+                .poll_pause
+                .is_some_and(|(paused, until)| paused == origin && Instant::now() < until)
+        {
+            return false;
+        }
         if !background {
             self.selection = None;
             self.directory_request = None;
         }
         self.selection_id += 1;
         let id = self.selection_id;
-        if self.workers.select(id, origin) {
+        let lifetime = Arc::new(());
+        if self.workers.select(id, origin, Arc::downgrade(&lifetime)) {
             self.tray.watch_active(true);
             self.selection = Some(SelectionRequest {
+                _lifetime: lifetime,
                 started: Instant::now(),
                 id,
                 hwnd,
@@ -749,6 +766,7 @@ impl App {
             return;
         };
         if pending.started.elapsed() >= SELECTION_TIMEOUT {
+            self.poll_pause = Some((pending.origin, Instant::now() + SELECTION_TIMEOUT));
             self.log("selection_expired", None, None);
             return;
         }
@@ -756,7 +774,8 @@ impl App {
             return;
         }
         if let Ok(path) = result {
-            self.log("selection_resolved", None, None);
+            self.poll_pause = None;
+            self.log("selection_resolved", None, Some(pending.started.elapsed()));
             let path = path.and_then(|item| safe_path(&item.into_path()).ok());
             self.open(
                 pending.mode,
@@ -766,7 +785,12 @@ impl App {
                 pending.flags,
             );
         } else {
-            self.log("selection_unavailable", None, None);
+            self.poll_pause = Some((pending.origin, Instant::now() + SELECTION_TIMEOUT));
+            self.log(
+                "selection_unavailable",
+                None,
+                Some(pending.started.elapsed()),
+            );
         }
     }
 
@@ -868,6 +892,7 @@ impl App {
                     window.request = request;
                     window.started = started;
                     window.checking = false;
+                    window.pending_stamp = None;
                     window.stamp = None;
                     window.ui.set_actions(request, Vec::new());
                     window.ui.set_picture(None, false, None);
@@ -878,6 +903,17 @@ impl App {
                     false
                 } else {
                     let options = PreviewOptions {
+                        tray_owner: self.tray.owner(),
+                        sizing: if document::matches(&path, &["pdf", "md", "markdown"]) {
+                            preview::Sizing::Document
+                        } else if document::matches(
+                            &path,
+                            &["csv", "tsv", "psv", "mp4", "mkv", "webm", "mov", "avi"],
+                        ) {
+                            preview::Sizing::Wide
+                        } else {
+                            preview::Sizing::Standard
+                        },
                         topmost: flags.topmost || self.settings.topmost,
                         focus_on_open: self.settings.focus_on_open,
                         show_in_taskbar: self.settings.show_in_taskbar,
@@ -907,6 +943,7 @@ impl App {
                             cancel: Arc::clone(&cancel),
                             stamp: None,
                             checking: false,
+                            pending_stamp: None,
                             started,
                             share: None,
                         },
@@ -947,7 +984,9 @@ impl App {
             .as_ref()
             .is_some_and(|r| r.started.elapsed() >= SELECTION_TIMEOUT)
         {
-            self.selection = None;
+            if let Some(stalled) = self.selection.take() {
+                self.poll_pause = Some((stalled.origin, Instant::now() + SELECTION_TIMEOUT));
+            }
             let replaced = self.workers.replace_stalled_selector();
             self.log(
                 if replaced {
@@ -1096,6 +1135,12 @@ impl App {
                 }
                 Ok(())
             }
+            PreviewEvent::DragFile(request) => {
+                if !self.controller.accepts(request) {
+                    return;
+                }
+                self.with_target(request.window, drag_file)
+            }
             PreviewEvent::Share(request) => {
                 if !self.controller.accepts(request) {
                     return;
@@ -1216,7 +1261,11 @@ impl App {
     }
 
     fn close(&mut self, id: WindowId) {
-        self.directory_request = None;
+        if self.controller.active() == Some(id) {
+            self.selection = None;
+            self.hold_origin = None;
+            self.directory_request = None;
+        }
         let change = self.controller.close(id);
         self.change(change, 0, Flags::default());
     }
@@ -1360,13 +1409,17 @@ impl App {
                 if let Some(directory) = self.settings_path.parent() {
                     self.catalog = Arc::new(Catalog::new(&settings, directory));
                 }
+                for window in self.windows.values_mut() {
+                    window.pending_stamp = None
+                }
                 self.settings = settings;
                 self.tray.show_icon(self.settings.show_tray);
                 self.directory_request = None;
                 self.apply_live_settings();
                 Outcome::Applied
             }
-            Err(_) => {
+            Err(error) => {
+                eprintln!("Settings rejected. Keeping current preferences. {error}");
                 self.log("settings_recovery", None, None);
                 Outcome::Rejected
             }
@@ -1400,6 +1453,21 @@ impl App {
             );
         }
     }
+}
+
+// Two consecutive matching observations suppress partial writes and the
+// transient missing path between rename and atomic replacement.
+fn confirmed_change<T: Copy + Eq>(pending: &mut Option<T>, current: T, next: T) -> bool {
+    if current == next {
+        *pending = None;
+        return false;
+    }
+    if *pending == Some(next) {
+        *pending = None;
+        return true;
+    }
+    *pending = Some(next);
+    false
 }
 
 fn trace_file(directory: &Path) -> Option<File> {
@@ -1512,6 +1580,35 @@ fn is_virtual(path: &Path) -> bool {
                 byte.is_ascii_hexdigit()
             }
         })
+}
+
+fn drag_file(hwnd: isize, path: &Path) -> io::Result<()> {
+    use windows::Win32::{
+        Foundation::HWND as Owner,
+        System::{
+            Com::IDataObject,
+            Ole::{DROPEFFECT_COPY, OleInitialize, OleUninitialize},
+        },
+        UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop},
+    };
+    if is_virtual(path) {
+        return Err(io::Error::other("A local file is required"));
+    }
+    let name = os_wide(path.as_os_str());
+    // SAFETY: the owning UI thread is STA. The Shell owns the drag loop and
+    // the objects are released on this thread before balancing OleInitialize.
+    unsafe {
+        OleInitialize(None).map_err(io::Error::other)?;
+        let result = (|| -> windows::core::Result<()> {
+            let item: IShellItem =
+                SHCreateItemFromParsingName(windows::core::PCWSTR(name.as_ptr()), None)?;
+            let data: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
+            SHDoDragDrop(Some(Owner(hwnd as _)), &data, None, DROPEFFECT_COPY)?;
+            Ok(())
+        })();
+        OleUninitialize();
+        result.map_err(io::Error::other)
+    }
 }
 
 fn shell_open(hwnd: isize, path: &Path) -> io::Result<()> {
@@ -1628,6 +1725,17 @@ mod tests {
             r"C:\example files\Türkçe.txt"
         );
         assert!(parse_arguments(["--quit", "unexpected"].into_iter().map(OsString::from)).is_err());
+    }
+
+    #[test]
+    fn atomic_replacement_and_missing_paths_are_coalesced() {
+        let mut pending = None;
+        for next in [None, Some(2), Some(3), Some(1), Some(4)] {
+            assert!(!confirmed_change(&mut pending, Some(1), next));
+        }
+        assert!(confirmed_change(&mut pending, Some(1), Some(4)));
+        assert!(!confirmed_change(&mut pending, Some(4), None));
+        assert!(confirmed_change(&mut pending, Some(4), None));
     }
 
     #[test]

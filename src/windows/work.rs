@@ -76,8 +76,9 @@ pub enum Work {
     CheckDirectory(u64, PathBuf),
 }
 
+type Lookup = (u64, selection::ShellOrigin, std::sync::Weak<()>);
 struct Selector {
-    sender: SyncSender<(u64, selection::ShellOrigin)>,
+    sender: SyncSender<Lookup>,
     ready: Arc<OwnedHandle>,
     thread: JoinHandle<()>,
 }
@@ -232,11 +233,16 @@ impl Workers {
         true
     }
 
-    pub fn select(&self, id: u64, origin: selection::ShellOrigin) -> bool {
+    pub fn select(
+        &self,
+        id: u64,
+        origin: selection::ShellOrigin,
+        lifetime: std::sync::Weak<()>,
+    ) -> bool {
         let Some(lane) = &self.selector else {
             return false;
         };
-        if lane.sender.try_send((id, origin)).is_err() {
+        if lane.sender.try_send((id, origin, lifetime)).is_err() {
             return false;
         }
         // SAFETY: the event remains live on both sides until the worker exits.
@@ -342,11 +348,7 @@ impl Drop for Workers {
     }
 }
 
-fn select_loop(
-    rx: Receiver<(u64, selection::ShellOrigin)>,
-    ready: Arc<OwnedHandle>,
-    events: WakeSender,
-) {
+fn select_loop(rx: Receiver<Lookup>, ready: Arc<OwnedHandle>, events: WakeSender) {
     // SAFETY: COM is initialized and finalized on this worker thread.
     let status = unsafe {
         CoInitializeEx(
@@ -355,7 +357,7 @@ fn select_loop(
         )
     };
     if status < 0 {
-        for (id, _) in rx {
+        for (id, _, _) in rx {
             let _ = events.send(Event::Selection(
                 id,
                 Err(io::Error::other("Shell STA unavailable")),
@@ -373,13 +375,18 @@ fn select_loop(
             }
         }
         match rx.try_recv() {
-            Ok((mut id, mut origin)) => {
-                while let Ok((new_id, new_origin)) = rx.try_recv() {
-                    id = new_id;
-                    origin = new_origin;
+            Ok(mut request) => {
+                while let Ok(newer) = rx.try_recv() {
+                    request = newer
                 }
-                let result = selection::resolve_captured(origin);
-                let _ = events.send(Event::Selection(id, result));
+                let (id, origin, lifetime) = request;
+                if lifetime.strong_count() == 0 {
+                    continue;
+                }
+                let result = selection::resolve_captured(origin, &lifetime);
+                if lifetime.strong_count() != 0 {
+                    let _ = events.send(Event::Selection(id, result));
+                }
             }
             Err(mpsc::TryRecvError::Empty) => {
                 let handle = ready.as_raw_handle();

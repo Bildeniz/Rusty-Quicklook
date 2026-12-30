@@ -177,11 +177,35 @@ impl SelectedItem {
 
 /// Resolves the first selected item in a previously captured view on a COM STA.
 /// Discard superseded results without toggling an existing preview.
-pub fn resolve_captured(origin: ShellOrigin) -> io::Result<Option<SelectedItem>> {
+pub fn resolve_captured(
+    origin: ShellOrigin,
+    lifetime: &std::sync::Weak<()>,
+) -> io::Result<Option<SelectedItem>> {
     if capture_origin(origin.hwnd) != Some(origin) {
         return Err(io::Error::other("selection origin changed"));
     }
 
+    // Probe only on the resolver STA. Do not start more Shell COM work on
+    // a blocked Explorer window. The UI owner backs off background polling.
+    if matches!(origin.kind, ShellKind::Explorer { .. } | ShellKind::Desktop)
+        && unsafe {
+            SendMessageTimeoutW(
+                HWND(origin.hwnd as _),
+                0,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                100,
+                None,
+            )
+        }
+        .0 == 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Shell not responding",
+        ));
+    }
     let selection = match origin.kind {
         ShellKind::Accessible { provider, .. } => Ok(Some(SelectedItem::classify(
             adapters::resolve(origin, provider)
@@ -190,8 +214,10 @@ pub fn resolve_captured(origin: ShellOrigin) -> io::Result<Option<SelectedItem>>
         ShellKind::Everything { list, caption } => {
             Ok(everything_path(HWND(list as _), HWND(caption as _)).map(SelectedItem::classify))
         }
-        ShellKind::Desktop => resolve_view(|shell| desktop_view(shell).map(Some)),
-        ShellKind::Explorer { tab } => resolve_view(|shell| explorer_view(shell, origin.hwnd, tab)),
+        ShellKind::Desktop => resolve_view(lifetime, |shell| desktop_view(shell).map(Some)),
+        ShellKind::Explorer { tab } => {
+            resolve_view(lifetime, |shell| explorer_view(shell, origin.hwnd, tab))
+        }
     };
     let item = selection.map_err(io::Error::other)?;
     if capture_origin(origin.hwnd) != Some(origin) {
@@ -201,6 +227,7 @@ pub fn resolve_captured(origin: ShellOrigin) -> io::Result<Option<SelectedItem>>
 }
 
 fn resolve_view(
+    lifetime: &std::sync::Weak<()>,
     find_view: impl FnOnce(&IShellWindows) -> WindowsResult<Option<IShellView>>,
 ) -> WindowsResult<Option<SelectedItem>> {
     // The caller owns the apartment. All interface pointers are used and released on it.
@@ -213,11 +240,20 @@ fn resolve_view(
         let Some(view) = find_view(&shell)? else {
             return Ok(None);
         };
-        let selected = || match view.cast::<IFolderView2>() {
-            Ok(view) => view.GetSelection(false),
-            Err(_) => {
-                let selection: IDataObject = view.GetItemObject(SVGIO_SELECTION)?;
-                SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(&selection)
+        let selected = || {
+            // Closing or replacing the preview invalidates the weak token.
+            // Never hold a strong reference across a blocking shell call.
+            if lifetime.strong_count() == 0 {
+                return Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_ABORT,
+                ));
+            }
+            match view.cast::<IFolderView2>() {
+                Ok(view) => view.GetSelection(false),
+                Err(_) => {
+                    let selection: IDataObject = view.GetItemObject(SVGIO_SELECTION)?;
+                    SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(&selection)
+                }
             }
         };
 

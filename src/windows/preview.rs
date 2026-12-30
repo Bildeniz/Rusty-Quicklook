@@ -21,14 +21,14 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
     DrawFocusRect, DrawTextW, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW, GetStockObject,
     GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT, HMONITOR, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow, RDW_ALLCHILDREN,
-    RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SelectObject, SetBkColor, SetBkMode,
-    SetDCBrushColor, SetTextColor, TRANSPARENT,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SelectObject,
+    SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::SystemServices::{
-    SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX, SS_OWNERDRAW,
+    SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX, SS_NOTIFY, SS_OWNERDRAW,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -140,6 +140,7 @@ pub enum PreviewEvent {
     Pin(WindowId),
     Viewer(RequestId, Action),
     Share(RequestId),
+    DragFile(RequestId),
     Hydrate(RequestId),
     Fullscreen(WindowId),
     Closed(WindowId),
@@ -147,6 +148,8 @@ pub enum PreviewEvent {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PreviewOptions {
+    pub sizing: Sizing,
+    pub tray_owner: isize,
     pub topmost: bool,
     pub focus_on_open: bool,
     pub show_in_taskbar: bool,
@@ -159,6 +162,8 @@ pub struct PreviewOptions {
 impl Default for PreviewOptions {
     fn default() -> Self {
         Self {
+            sizing: Sizing::Standard,
+            tray_owner: 0,
             topmost: true,
             focus_on_open: false,
             show_in_taskbar: false,
@@ -282,10 +287,17 @@ impl PreviewWindow {
             restore_window: Cell::new(None),
         });
 
-        let taskbar_style = if options.show_in_taskbar {
-            WS_EX_APPWINDOW
+        // A tool window loses the native maximize button and Snap hit testing.
+        // Use the hidden tray owner to omit a taskbar entry while keeping a
+        // normal caption. Without a taskbar button there is no minimize target.
+        let (owner, taskbar_style, style) = if options.show_in_taskbar {
+            (null_mut(), WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW)
         } else {
-            WS_EX_TOOLWINDOW
+            (
+                options.tray_owner as HWND,
+                0,
+                WS_OVERLAPPEDWINDOW & !WS_MINIMIZEBOX,
+            )
         };
         let mut ex_style = WS_EX_CONTROLPARENT | taskbar_style;
         if options.topmost {
@@ -295,17 +307,17 @@ impl PreviewWindow {
         // SAFETY: class, title, and state pointer stay valid through CreateWindowExW.
         // On success the returned owner retains the state until DestroyWindow returns.
         let hwnd = unsafe {
-            let (x, y, width, height) = initial_bounds(origin as HWND, dpi);
+            let (x, y, width, height) = initial_bounds(origin as HWND, dpi, options.sizing);
             CreateWindowExW(
                 ex_style,
                 CLASS_NAME_WIDE,
                 w!("Rusty Quicklook"),
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                style | WS_CLIPCHILDREN,
                 x,
                 y,
                 width,
                 height,
-                null_mut(),
+                owner,
                 null_mut(),
                 instance,
                 Rc::as_ptr(&state).cast(),
@@ -328,6 +340,12 @@ impl PreviewWindow {
                 1,
                 0,
             );
+            for child in [
+                window.state.controls.get().heading,
+                window.state.controls.get().item_name,
+            ] {
+                windows_sys::Win32::UI::Shell::SetWindowSubclass(child, Some(file_mouse), 1, 0);
+            }
             window.state.dpi.set(dpi_for_window(hwnd));
             apply_theme(hwnd, &window.state);
             let no_transition = i32::from(!options.show_transition);
@@ -844,6 +862,9 @@ unsafe extern "system" fn window_proc(
                 }
                 return 0;
             }
+            WM_DISPLAYCHANGE => {
+                refit(hwnd, state, None);
+            }
             WM_SIZE => {
                 layout(hwnd, state);
                 return 0;
@@ -861,13 +882,14 @@ unsafe extern "system" fn window_proc(
                     state.dpi.set(dpi);
                 }
                 update_fonts(state);
-                if state.restore_window.get().is_none() {
-                    position_rect(hwnd, *(lparam as *const RECT), 0);
-                }
+                refit(hwnd, state, Some(*(lparam as *const RECT)));
                 layout(hwnd, state);
                 return 0;
             }
             WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
+                if message == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA as usize {
+                    refit(hwnd, state, None);
+                }
                 apply_theme(hwnd, state);
                 RedrawWindow(
                     hwnd,
@@ -972,6 +994,47 @@ fn emit(state: &WindowState, event: impl FnOnce(WindowId) -> PreviewEvent) {
         // A synchronous button notification can run inside GetMessageW. Post a
         // queued message so the loop wakes even when no other input arrives.
         unsafe { PostThreadMessageW(state.thread_id, super::WAKE, 0, 0) };
+    }
+}
+
+// Only filename controls initiate file operations. Keep text selection and
+// viewer pan gestures independent, and let Windows own the native caption.
+unsafe extern "system" fn file_mouse(
+    hwnd: HWND,
+    msg: u32,
+    w: usize,
+    l: isize,
+    _id: usize,
+    _data: usize,
+) -> isize {
+    use windows_sys::Win32::UI::{Input::KeyboardAndMouse::DragDetect, Shell::DefSubclassProc};
+    // SAFETY: subclassed children live inside the parent lifetime. Reacquire
+    // the state after DragDetect, which pumps messages.
+    unsafe {
+        if msg == WM_NCHITTEST {
+            return HTCLIENT as isize;
+        }
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+            let parent = GetParent(hwnd);
+            let ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *const WindowState;
+            if ptr.is_null() {
+                return 0;
+            }
+            let request = (*ptr).request.get();
+            if msg == WM_LBUTTONDBLCLK {
+                emit(&*ptr, |_| PreviewEvent::Viewer(request, Action::Open));
+            } else {
+                let mut point = POINT::default();
+                if GetCursorPos(&mut point) != 0
+                    && DragDetect(hwnd, point) != 0
+                    && GetWindowLongPtrW(parent, GWLP_USERDATA) == ptr as isize
+                {
+                    emit(&*ptr, |_| PreviewEvent::DragFile(request));
+                }
+            }
+            return 0;
+        }
+        DefSubclassProc(hwnd, msg, w, l)
     }
 }
 
@@ -1188,13 +1251,13 @@ unsafe fn create_controls(
     let heading = child(
         w!("STATIC"),
         labels.heading,
-        WS_VISIBLE | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
+        WS_VISIBLE | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX | SS_NOTIFY,
         0,
     )?;
     let item_name = child(
         w!("STATIC"),
         "",
-        SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
+        SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX | SS_NOTIFY,
         0,
     )?;
     // The static label immediately precedes the edit in Win32 control order.
@@ -1244,7 +1307,6 @@ unsafe fn layout(hwnd: HWND, state: &WindowState) {
     let topmost_width = px(TOPMOST_WIDTH);
     let right = (bounds.right - margin).max(margin);
     let open_left = (right - open_width - more_width - gap).max(margin);
-    let has_title = state.restore_window.get().is_some();
     let show_topmost = open_left - (margin + topmost_width + pin_width + gap) >= px(68);
     let pin_left = margin + if show_topmost { topmost_width + gap } else { 0 };
     let title_left = pin_left + pin_width + px(12);
@@ -1292,7 +1354,7 @@ unsafe fn layout(hwnd: HWND, state: &WindowState) {
             button_top,
             (open_left - title_left - px(10)).max(0),
             button_height,
-            has_title,
+            true,
         );
         let (art, mut text) = picture::bounds(state, margin, body_top, body_width, body_height);
         position_child(
@@ -1450,7 +1512,7 @@ unsafe fn create_font(height: i32, weight: u32) -> HFONT {
 
 fn contains_owned_window(owner: HWND, mut candidate: HWND) -> bool {
     while !candidate.is_null() {
-        if candidate == owner {
+        if candidate == owner || unsafe { IsChild(owner, candidate) } != 0 {
             return true;
         }
         // SAFETY: GetWindow borrows the handle and returns its owner or NULL.
@@ -1632,7 +1694,7 @@ unsafe fn apply_theme(hwnd: HWND, state: &WindowState) {
     }
 }
 
-unsafe fn initial_bounds(origin: HWND, dpi: u32) -> (i32, i32, i32, i32) {
+unsafe fn initial_bounds(origin: HWND, dpi: u32, sizing: Sizing) -> (i32, i32, i32, i32) {
     let mut cursor = POINT::default();
     // SAFETY: cursor is writable and the monitor functions accept these coordinates
     // or a window handle. In the absence of a monitor, let the OS pick a position.
@@ -1650,21 +1712,79 @@ unsafe fn initial_bounds(origin: HWND, dpi: u32) -> (i32, i32, i32, i32) {
     let Some(info) = (unsafe { monitor_info(monitor) }) else {
         return (CW_USEDEFAULT, CW_USEDEFAULT, width, height);
     };
-    let bounds = info.rcWork;
-    let area_width = bounds.right - bounds.left;
-    let area_height = bounds.bottom - bounds.top;
-    let width = (area_width * 74 / 100)
-        .clamp(width, scaled(1440, dpi))
-        .min(area_width);
-    let height = (area_height * 86 / 100)
-        .clamp(height, scaled(1180, dpi))
-        .min(area_height);
+    let bounds = preferred(info.rcWork, dpi, sizing);
     (
-        bounds.left + (area_width - width) / 2,
-        bounds.top + (area_height - height) / 2,
-        width,
-        height,
+        bounds.left,
+        bounds.top,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top,
     )
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Sizing {
+    Standard,
+    Document,
+    Wide,
+}
+
+fn preferred(work: RECT, dpi: u32, policy: Sizing) -> RECT {
+    let (x, y, max_w, max_h) = match policy {
+        Sizing::Standard => (74, 86, 1440, 1180),
+        Sizing::Document => (65, 92, 1140, 1450),
+        Sizing::Wide => (85, 86, 1720, 1180),
+    };
+    let w = (work.right - work.left).max(1);
+    let h = (work.bottom - work.top).max(1);
+    let width = (w * x / 100)
+        .clamp(scaled(710, dpi), scaled(max_w, dpi))
+        .min(w);
+    let height = (h * y / 100)
+        .clamp(scaled(470, dpi), scaled(max_h, dpi))
+        .min(h);
+    let left = work.left + (w - width) / 2;
+    let top = work.top + (h - height) / 2;
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+fn constrain(rect: RECT, work: RECT) -> RECT {
+    let width = (rect.right - rect.left).min(work.right - work.left);
+    let height = (rect.bottom - rect.top).min(work.bottom - work.top);
+    let left = rect.left.clamp(work.left, work.right - width);
+    let top = rect.top.clamp(work.top, work.bottom - height);
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+unsafe fn refit(hwnd: HWND, state: &WindowState, suggested: Option<RECT>) {
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            return;
+        }
+        let mut rect = RECT::default();
+        if let Some(next) = suggested {
+            rect = next
+        } else if GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        let Some(m) = monitor_info(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST)) else {
+            return;
+        };
+        if state.restore_window.get().is_some() {
+            position_rect(hwnd, m.rcMonitor, 0)
+        } else if IsZoomed(hwnd) == 0 {
+            position_rect(hwnd, constrain(rect, m.rcWork), 0)
+        }
+    }
 }
 
 unsafe fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
@@ -1730,6 +1850,35 @@ fn wide(text: &str, multiline: bool) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn work_area_layout_handles_portrait_negative_origins_and_docking() {
+        let work = RECT {
+            left: -1080,
+            top: -100,
+            right: 0,
+            bottom: 1770,
+        };
+        for dpi in [96, 144, 192, 240] {
+            for policy in [Sizing::Document, Sizing::Standard, Sizing::Wide] {
+                let r = preferred(work, dpi, policy);
+                assert!(
+                    r.left >= work.left
+                        && r.right <= 0
+                        && r.top >= work.top
+                        && r.bottom <= work.bottom
+                );
+                assert!(((r.left - work.left) - (work.right - r.right)).abs() <= 1);
+            }
+        }
+        let old = RECT {
+            left: 100,
+            top: 200,
+            right: 1750,
+            bottom: 790,
+        };
+        let r = constrain(old, work);
+        assert_eq!((r.left, r.top, r.right, r.bottom), (-1080, 200, 0, 790));
+    }
     use super::*;
     use std::sync::mpsc::channel;
 
@@ -1763,6 +1912,9 @@ mod tests {
             run_command(first.state.hwnd.get(), &first.state, FIRST_VIEWER_ACTION);
             run_command(second.state.hwnd.get(), &second.state, COPY_PATH);
             run_command(first.state.hwnd.get(), &first.state, OPEN_WITH);
+            run_command(first.state.hwnd.get(), &first.state, SHARE);
+            run_command(second.state.hwnd.get(), &second.state, SHARE);
+            SendMessageW(second.state.controls.get().heading, WM_LBUTTONDBLCLK, 0, 0);
         }
         first.set_actions(
             RequestId {
@@ -1779,6 +1931,12 @@ mod tests {
         assert_eq!(
             events.try_recv(),
             Ok(PreviewEvent::Viewer(pinned, Action::OpenWith))
+        );
+        assert_eq!(events.try_recv(), Ok(PreviewEvent::Share(pinned)));
+        assert_eq!(events.try_recv(), Ok(PreviewEvent::Share(active)));
+        assert_eq!(
+            events.try_recv(),
+            Ok(PreviewEvent::Viewer(active, Action::Open))
         );
         // SAFETY: a stale menu index no longer has a corresponding action.
         unsafe { run_command(first.state.hwnd.get(), &first.state, FIRST_VIEWER_ACTION) };

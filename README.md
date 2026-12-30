@@ -29,7 +29,7 @@ A second invocation sends its command to the current per-user Windows session. T
 
 ## Viewers and native plugins
 
-The English preview starts with **Always on top** enabled unless your settings specify `"topmost": false`. **Pin** keeps the current file in its own window. **More** offers other enabled viewers for the current file. Choosing **Reopen as File information** or **Reopen as Text** affects only that preview. F5 restores automatic viewer selection.
+The English preview starts with **Always on top** enabled unless your settings specify `"topmost": false`. **Pin** keeps the current file in its own window. Double-click the filename in the action bar to open the item, or drag it to an Explorer folder to copy it. **More** offers other enabled viewers for the current file. Choosing **Reopen as File information** or **Reopen as Text** affects only that preview. F5 restores automatic viewer selection.
 
 External viewers are off by default. The [native plugin contract](docs/plugin-protocol.md) describes the registry, digest approvals, settings overrides and isolated worker process. The [example worker](examples/preview_worker.rs) returns a document and a line navigation action. The standard Markdown path uses Rich Edit. HTML, full document views and media playback use the WebView2 Runtime on demand. Playable streams depend on available codecs.
 
@@ -61,6 +61,44 @@ The optional `text` object in settings accepts `wrap`, `line_numbers`, `highligh
 
 The tray can create and open `%APPDATA%\QuickLook-WRust\settings.json`. Place a `portable.lock` marker next to the binary to use its `UserData` directory. The schema is version 1. Boolean keys include `show_tray`, `topmost`, `focus_on_open`, `close_on_lost_focus`, `close_on_space_hold`, `show_in_taskbar`, `show_transition`, `show_reload`, `auto_reload` and `allowlist_enabled`. Set `theme` to `system`, `light` or `dark`. Extension lists use `extension_allowlist` and `extension_blocklist`. Reload settings from the tray or CLI after editing.
 
+### Settings schema and defaults
+
+The version 1 defaults below apply to missing keys. The file size limit is 64 KiB. An invalid reload preserves the running configuration. A malformed file at startup triggers default settings and a diagnostic.
+
+```json
+{
+  "schema_version": 1,
+  "show_tray": true,
+  "topmost": true,
+  "focus_on_open": false,
+  "mute_videos": true,
+  "close_on_lost_focus": false,
+  "close_on_space_hold": true,
+  "show_in_taskbar": false,
+  "show_transition": true,
+  "show_reload": false,
+  "auto_reload": false,
+  "theme": "system",
+  "text": {
+    "wrap": true,
+    "line_numbers": true,
+    "highlight": true,
+    "font_size": 14
+  },
+  "extension_allowlist": [],
+  "extension_blocklist": [
+    "insv"
+  ],
+  "allowlist_enabled": false,
+  "viewers": {},
+  "trusted_manifests": {}
+}
+```
+
+Viewer IDs map to optional enabled, priority and formats fields. Up to 64 overrides are allowed. Each format uses a kind and, where applicable, a value. For example, an extension entry uses `{"kind":"extension","value":"txt"}`. Trusted manifests map up to 32 external plugin IDs to lowercase SHA-256 digests. See the [plugin contract](docs/plugin-protocol.md).
+
+Automatic reload polls only ready local or network filesystem previews when enabled. Two matching observations confirm a change before reloading. A replacement at the original path is tracked independently for each window. Renaming an item to a different path does not redirect a pinned preview.
+
 Run the Rust checks and use PowerShell 7 for the native smoke script.
 
 ```powershell
@@ -81,7 +119,7 @@ On one Windows 11 x64 desktop, two sequential QuickLook 4.6.0 portable runs and 
 
 Each cell sums private bytes for the resident process and its descendants. The same ten local fixtures were used with one app running at a time. Rust tracing was enabled. Idle was sampled after ten seconds and recovery four seconds after the final close.
 
-| Sample | QuickLook A | QuickLook B | Rusty Quicklook |
+| Sample | QuickLook 4.6.0 (Run 1) | QuickLook 4.6.0 (Run 2) | Rusty Quicklook |
 |---|---:|---:|---:|
 | Idle | 208.68 | 210.88 | 2.48 |
 | Text | 304.62 | 303.95 | 3.66 |

@@ -69,6 +69,10 @@ struct Context {
 }
 
 impl Tray {
+    pub fn owner(&self) -> isize {
+        self.hwnd as isize
+    }
+
     pub fn create(events: WakeSender) -> io::Result<Self> {
         let class = wide("RustyQuicklook.TrayOwner");
         let title = wide("Rusty Quicklook");
