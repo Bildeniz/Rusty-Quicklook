@@ -23,7 +23,7 @@ python scripts/platform-probe.py --require-pdfium
 
 For a build without PDFium, omit both Python commands. The staging script downloads the pinned runtime and license notices. Without a verified DLL, basic PDF previews use Windows.Data.Pdf. The [platform probe](scripts/platform-probe.py) can also inspect a build without requiring PDFium when run without arguments.
 
-In Explorer, select a file and press Space. Use the tray menu to choose a file, open settings, reload settings, restart or quit. The preview exposes native window controls, pin, default open and a More menu. F5 reloads, F11 toggles fullscreen, and Escape closes the active preview. Holding Space for 750 ms can close its transient preview on release.
+In Explorer, select a file and press Space. Use the tray menu to choose a file, open settings, reload settings, restart or quit. The preview exposes native window controls, pin, default open and a More menu. F5 reloads, F11 toggles fullscreen, and Escape closes the active preview. With the default settings, holding Space for at least 500 ms closes the transient preview on release.
 
 A second invocation sends its command to the current per-user Windows session. The public controls are `--toggle`, `--invoke`, `--switch`, `--close`, `--reload`, `--fullscreen`, `--open`, `--forget`, `--settings`, `--reload-settings`, `--show-tray` and `--quit`. Pass a path as the first argument with optional `--top` or `--pin` to request a combined preview action.
 
@@ -98,9 +98,17 @@ These are snapshots of committed private memory on a shared desktop. Peak memory
 
 ## Current scope
 
-The core path uses Win32, native controls, Shell COM and Rust preview workers. Explorer and Desktop selection and Everything 1.5 have code paths. The [implementation status](progress.md#p0-p2-implementation-status) identifies which flows have been exercised and lists pending shell and rendering coverage.
+The core path uses Win32, native controls, Shell COM and Rust preview workers. Explorer and Desktop selection have been tested on Windows 11 x64. The [implementation status](progress.md#p0-p2-implementation-status) identifies which flows have been exercised and lists pending shell and rendering coverage.
 
 Existing QuickLook plugin and WPF compatibility are reserved for a later, separately confirmed release. See the [current scope decision](agents.md#current-release-scope).
+
+### TODO: Features not yet supported
+
+The current alpha does not officially support the following scenarios. Some have experimental code or partial test coverage. See [P1 verification](progress.md#p1-host-verification) for details.
+
+- [ ] **P1-05 — Third-party file managers.** Complete and verify selection support for Everything (including 1.5), Directory Opus, MultiCommander, Internet Download Manager, File Pilot and DeskBox. The experimental adapters depend on the application version and the selection data it exposes.
+- [ ] **P1-06 — Storage and file links.** Verify previews on removable USB drives, UNC network shares, OneDrive online-only files and symbolic links. Cover disconnections, unavailable files and explicit downloads.
+- [ ] **P1-07 — Windows session recovery.** Verify that the tray icon returns after Windows Explorer restarts and that previews work after unlocking Windows or resuming from sleep. Simulated notifications passed. Real session transitions remain unverified.
 
 ## Upstream reference
 
