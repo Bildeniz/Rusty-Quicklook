@@ -46,7 +46,7 @@ pub(super) struct Picture {
     background: Option<u32>,
     pixels: Vec<u8>,
     pub(super) inverted: bool,
-    zoom: f32,
+    pub(super) zoom: f32,
 }
 
 impl Picture {
@@ -82,12 +82,7 @@ impl Picture {
         p.frames = frames.map(|(ms, b)| (ms, Rc::new(b))).collect();
         p.delay = delay;
         p.loops = image.loops;
-        let mut motion = 0i32;
-        // SAFETY: Windows writes a BOOL to the local variable.
-        unsafe {
-            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut motion).cast(), 0);
-        }
-        p.playing = !p.frames.is_empty() && motion != 0;
+        p.playing = !p.frames.is_empty() && super::motion_allowed();
         Some(p)
     }
     pub(super) fn animated(&self) -> bool {
@@ -175,6 +170,9 @@ pub(super) fn command(state: &WindowState, command: usize) {
         }
         Rc::clone(&p.source)
     };
+    if matches!(command, ZOOM_IN | ZOOM_OUT | FIT) {
+        super::pdf_bar::sync_zoom(state);
+    }
     if command == 20 {
         schedule(state);
     }
@@ -209,6 +207,7 @@ pub(super) fn bounds(state: &WindowState, x: i32, y: i32, w: i32, h: i32) -> (RE
         right: x + w.max(0),
         bottom: y + h.max(0),
     };
+    let h = super::pdf_bar::position(state, x, y, w, h);
     let image = state.picture.borrow();
     let Some(p) = image.as_ref() else {
         return (RECT::default(), rect(x, y, w, h));
@@ -285,7 +284,11 @@ pub(super) unsafe fn paint(state: &WindowState, item: &DRAWITEMSTRUCT) {
             .palette
             .get()
             .map_or_else(|| GetSysColor(COLOR_WINDOW), |p| p.canvas);
-        let background = if p.light { 0xffffff } else { background };
+        let background = if p.light {
+            0xffffff
+        } else {
+            state.pdf_background().unwrap_or(background)
+        };
         if !p.opaque {
             p.composite(background);
         }
@@ -294,14 +297,40 @@ pub(super) unsafe fn paint(state: &WindowState, item: &DRAWITEMSTRUCT) {
         p.pan = (p.pan.0.clamp(-dx, dx), p.pan.1.clamp(-dy, dy));
         let saved = SaveDC(dc);
         SetDCBrushColor(dc, background);
-        FillRect(dc, &rect, GetStockObject(DC_BRUSH));
+        // Paint only the exposed gutters. Clearing the entire canvas first
+        // wastes a full surface write and flashes the background on page turns.
+        let x = rect.left + (w - dw) / 2 + p.pan.0;
+        let y = rect.top + (h - dh) / 2 + p.pan.1;
+        let gutter = |left, top, right, bottom| {
+            if right > left && bottom > top {
+                FillRect(
+                    dc,
+                    &RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    },
+                    GetStockObject(DC_BRUSH),
+                );
+            }
+        };
+        gutter(rect.left, rect.top, x, rect.bottom);
+        gutter(x + dw, rect.top, rect.right, rect.bottom);
+        gutter(x.max(rect.left), rect.top, (x + dw).min(rect.right), y);
+        gutter(
+            x.max(rect.left),
+            y + dh,
+            (x + dw).min(rect.right),
+            rect.bottom,
+        );
         SetStretchBltMode(dc, HALFTONE);
         SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
         let paint = || {
             StretchDIBits(
                 dc,
-                rect.left + (w - dw) / 2 + p.pan.0,
-                rect.top + (h - dh) / 2 + p.pan.1,
+                x,
+                y,
                 dw,
                 dh,
                 0,
@@ -323,7 +352,9 @@ pub(super) unsafe fn paint(state: &WindowState, item: &DRAWITEMSTRUCT) {
         // same source and destination with the driver's basic stretch mode.
         if matches!(paint(), 0 | -1) {
             SetStretchBltMode(dc, windows_sys::Win32::Graphics::Gdi::COLORONCOLOR);
-            paint();
+            if matches!(paint(), 0 | -1) {
+                FillRect(dc, &rect, GetStockObject(DC_BRUSH));
+            }
         }
         if saved != 0 {
             RestoreDC(dc, saved);
@@ -397,6 +428,7 @@ pub(super) unsafe extern "system" fn mouse(
                     SetCapture(hwnd);
                 }
                 WM_MOUSEMOVE => {
+                    super::pdf_bar::wake(state);
                     if let Some(p) = state.picture.borrow_mut().as_mut()
                         && let Some(prev) = p.drag
                     {

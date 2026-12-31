@@ -47,6 +47,7 @@ pub struct Stamp {
 
 #[derive(Default)]
 pub struct Content {
+    pub page: Option<(u32, u32)>,
     pub password_prompt: bool,
     pub text: bool,
     pub title: String,
@@ -127,11 +128,11 @@ impl Pending {
                 cancel.store(true, Ordering::Release);
                 Event::Content(
                     id,
-                    Content {
+                    Box::new(Content {
                         title: "Preview unavailable".into(),
                         body: "The preview timed out. Press F5 to retry.".into(),
                         ..Content::default()
-                    },
+                    }),
                 )
             }
             Self::Check(id) => Event::CheckExpired(id),
@@ -439,7 +440,7 @@ fn process(job: Work, events: &WakeSender) -> Event {
                     },
                 );
                 if !cancel.load(Ordering::Acquire) {
-                    return Event::Content(id, content);
+                    return Event::Content(id, Box::new(content));
                 }
             }
             Event::Cancelled(id)
@@ -590,7 +591,8 @@ fn inspect(
         let mut actions = super::pdf::actions(n, total);
         actions.extend(rendered.actions);
         return Content {
-            title: format!("Page {n} of {total}  ·  {title}"),
+            title,
+            page: Some((n, total)),
             body: String::from("PDF"),
             image: Some(image),
             actions,
@@ -704,6 +706,7 @@ fn inspect(
         }
     }
     Content {
+        page: None,
         password_prompt: false,
         title,
         body,

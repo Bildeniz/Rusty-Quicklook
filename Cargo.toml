@@ -72,6 +72,7 @@ windows-collections = "0.3.2"
 windows-future = "0.3.2"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",

@@ -320,7 +320,17 @@ impl Renderer {
                 .is_some_and(|pipe| pipe.write_all(request).is_ok())
     }
 }
-thread_local! {static RENDERER:RefCell<Option<Renderer>>=const{RefCell::new(None)};}
+thread_local! {static RENDERER:RefCell<Option<(Renderer,Instant)>>=const{RefCell::new(None)};}
+// Release process and pipe handles even when there is no subsequent PDF.
+pub(super) fn idle_wait() -> Option<Duration> {
+    RENDERER.with_borrow_mut(|slot| {
+        let remaining = Duration::from_secs(3).checked_sub(slot.as_ref()?.1.elapsed());
+        if remaining.is_none() {
+            slot.take();
+        }
+        remaining
+    })
+}
 pub fn render(path: &Path, number: u32, password: &str, cancel: &AtomicBool) -> Option<Preview> {
     let path: Vec<_> = path.as_os_str().encode_wide().collect();
     if path.len() > 32768 || cancel.load(Ordering::Relaxed) {
@@ -336,7 +346,7 @@ pub fn render(path: &Path, number: u32, password: &str, cancel: &AtomicBool) -> 
     req.extend((password.len() as u32).to_le_bytes());
     req.extend_from_slice(password.as_bytes());
     RENDERER.with(|slot| {
-        let mut renderer = slot.take();
+        let mut renderer = slot.take().map(|(r, _)| r);
         if !renderer.as_mut().is_some_and(|r| r.send(&req)) {
             renderer = Some(Renderer::start()?);
             if !renderer.as_mut()?.send(&req) {
@@ -351,7 +361,7 @@ pub fn render(path: &Path, number: u32, password: &str, cancel: &AtomicBool) -> 
                 .recv_timeout(Duration::from_millis(15))
             {
                 Ok(Some(page)) => {
-                    slot.replace(renderer);
+                    slot.replace(Some((renderer?, Instant::now())));
                     return Some(page);
                 }
                 Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => return None,

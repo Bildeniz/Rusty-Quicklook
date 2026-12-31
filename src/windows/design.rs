@@ -56,7 +56,12 @@ thread_local! {
 pub(super) fn next_job<T>(rx: &Receiver<T>) -> Option<T> {
     loop {
         let cache_wait = RECENT.with_borrow_mut(|c| c.expire(Instant::now()));
-        let Some(wait) = cache_wait.into_iter().chain(sandbox::profile_wait()).min() else {
+        let Some(wait) = cache_wait
+            .into_iter()
+            .chain(sandbox::profile_wait())
+            .chain(super::pdf::idle_wait())
+            .min()
+        else {
             return rx.recv().ok();
         };
         match rx.recv_timeout(wait) {

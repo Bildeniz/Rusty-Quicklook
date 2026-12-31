@@ -79,7 +79,7 @@ pub(super) fn position(s: &WindowState, r: RECT) {
     let Some([label, input, button]) = s.prompt.get() else {
         return;
     };
-    let px = |n| scaled(n, s.dpi.get());
+    let px = |n| scaled(n, s.ui_dpi());
     let width = (r.right - r.left).clamp(0, px(390));
     let x = (r.left + r.right - width) / 2;
     let y = ((r.top + r.bottom) / 2).max(r.top + px(30));

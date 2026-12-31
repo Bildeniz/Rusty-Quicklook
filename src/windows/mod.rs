@@ -69,11 +69,11 @@ const CLAIMED: u8 = 1;
 const CANCELLED: u8 = 2;
 
 enum Event {
-    Key(u64, KeyEvent),
+    Key(u64, KeyEvent, Instant),
     RenderDone(u64, Box<Event>),
     CheckExpired(RequestId),
     Selection(u64, io::Result<Option<selection::SelectedItem>>),
-    Content(RequestId, Content),
+    Content(RequestId, Box<Content>),
     Progress(RequestId, String),
     FileStamp(RequestId, Option<Stamp>),
     Cancelled(RequestId),
@@ -178,6 +178,7 @@ struct DirectoryRequest {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Flags {
+    lookup: Option<u64>,
     pdf_page: u32,
     topmost: bool,
     pinned: bool,
@@ -432,9 +433,7 @@ impl App {
                 if self.workers.completed(worker) {
                     self.event(*result);
                 }
-                self.tray.watch_active(
-                    self.selection.is_some() || !self.windows.is_empty() || self.workers.busy(),
-                );
+                self.update_watch();
             }
             Event::CheckExpired(request) => {
                 if let Some(window) = self.windows.get_mut(&request.window)
@@ -443,7 +442,7 @@ impl App {
                     window.checking = false;
                 }
             }
-            Event::Key(sequence, event) => self.key(sequence, event),
+            Event::Key(sequence, event, at) => self.key(sequence, event, at),
             Event::Selection(id, result) => self.selected(id, result),
             Event::Progress(request, body) => {
                 if self.controller.accepts(request)
@@ -458,35 +457,56 @@ impl App {
                 if self.controller.finish(request)
                     && let Some(window) = self.windows.get_mut(&request.window)
                 {
+                    let native = content.web.is_none()
+                        && !content.password_prompt
+                        && (content.image.is_some()
+                            || content.table.is_some()
+                            || content.archive.is_some()
+                            || content.text);
                     window.stamp = content.stamp;
                     if content.body.is_empty() {
                         content.body = "Empty file".into();
                     }
                     window.ui.set_actions(request, content.actions);
-                    window
-                        .ui
-                        .set_picture(content.picture, content.online, content.image);
-                    if content.password_prompt {
+                    let turned = window.ui.showing_pdf()
+                        && content.page.is_some_and(|page| {
+                            content
+                                .image
+                                .take()
+                                .is_some_and(|image| window.ui.turn_to(&content.title, page, image))
+                        });
+                    if !turned {
+                        window.ui.set_page(content.page);
                         window
                             .ui
-                            .prompt(&content.title, &content.body, window.prompt_origin);
-                    } else if let Some(page) = content.web {
-                        window
-                            .ui
-                            .set_web(&content.title, *page, self.settings.mute_videos);
-                    } else if let Some(table) = content.table {
-                        window.ui.set_table(&content.title, *table);
-                    } else if let Some(tree) = content.archive {
-                        window.ui.set_archive(&content.title, *tree);
-                    } else if content.text {
-                        window
-                            .ui
-                            .set_text(&content.title, content.body, self.settings.text);
-                    } else {
-                        window.ui.set_content(&content.title, &content.body);
+                            .set_picture(content.picture, content.online, content.image);
+                        if content.password_prompt {
+                            window
+                                .ui
+                                .prompt(&content.title, &content.body, window.prompt_origin);
+                        } else if let Some(page) = content.web {
+                            window
+                                .ui
+                                .set_web(&content.title, *page, self.settings.mute_videos);
+                        } else if let Some(table) = content.table {
+                            window.ui.set_table(&content.title, *table);
+                        } else if let Some(tree) = content.archive {
+                            window.ui.set_archive(&content.title, *tree);
+                        } else if content.text {
+                            window
+                                .ui
+                                .set_text(&content.title, content.body, self.settings.text);
+                        } else {
+                            window.ui.set_content(&content.title, &content.body);
+                        }
                     }
                     let elapsed = window.started.elapsed();
+                    let paint = (self.trace.is_some() && native && window.ui.flush_paint())
+                        .then(|| window.started.elapsed());
                     self.log("content_committed", Some(request), Some(elapsed));
+                    if paint.is_some() {
+                        self.log("native_content_painted", Some(request), paint);
+                    }
                 }
             }
             Event::FileStamp(request, stamp) => {
@@ -542,6 +562,7 @@ impl App {
 
     fn command(&mut self, request: Request) -> Outcome {
         let flags = Flags {
+            lookup: None,
             topmost: request.topmost,
             pinned: request.pinned,
             pdf_page: 0,
@@ -610,7 +631,7 @@ impl App {
         }
     }
 
-    fn key(&mut self, sequence: u64, event: KeyEvent) {
+    fn key(&mut self, sequence: u64, event: KeyEvent, at: Instant) {
         let mut logical = event;
         // An interactive viewer can take focus between Space down and up.
         // Keep only that gesture bound to its shell origin, never another window.
@@ -637,7 +658,15 @@ impl App {
         if foreground() != event.origin {
             return;
         }
-        self.log("input_received", None, None);
+        let lookup = matches!(action, Action::Toggle | Action::Switch).then(|| {
+            self.selection_id += 1;
+            self.selection_id
+        });
+        let flags = Flags {
+            lookup,
+            ..Default::default()
+        };
+        self.trace_event("input_received", None, Some(at.elapsed()), lookup);
         let local = self
             .windows
             .iter()
@@ -647,18 +676,18 @@ impl App {
             Action::Toggle
                 if local
                     .and_then(|id| self.windows.get(&id))
-                    .is_some_and(|w| w.ui.typing()) => {}
+                    .is_some_and(|w| w.ui.typing() || w.ui.toolbar_focus()) => {}
             Action::Toggle => {
                 self.hold_origin = None;
                 if let Some(id) = local.filter(|&id| !self.controller.is_pinned(id)) {
                     self.close(id);
-                } else if self.select(event.origin, OpenMode::Toggle, Flags::default(), false) {
+                } else if self.select(event.origin, OpenMode::Toggle, flags, false) {
                     self.hold_origin = Some(event.origin);
                 }
             }
             Action::Switch => {
                 if active.is_some() {
-                    self.select(event.origin, OpenMode::Switch, Flags::default(), true);
+                    self.select(event.origin, OpenMode::Switch, flags, true);
                 }
             }
             Action::CloseAfterHold if released == Some(logical.origin) => {
@@ -677,6 +706,12 @@ impl App {
                             self.close(id);
                         }
                         Action::Open if local.is_some() => {
+                            if let Some(window) = self.windows.get(&id)
+                                && window.ui.toolbar_focus()
+                            {
+                                window.ui.invoke_focused_button();
+                                return;
+                            }
                             if !self
                                 .windows
                                 .get(&id)
@@ -733,11 +768,17 @@ impl App {
             self.selection = None;
             self.directory_request = None;
         }
-        self.selection_id += 1;
-        let id = self.selection_id;
+        let id = flags.lookup.unwrap_or_else(|| {
+            self.selection_id += 1;
+            self.selection_id
+        });
         let lifetime = Arc::new(());
         if self.workers.select(id, origin, Arc::downgrade(&lifetime)) {
             self.tray.watch_active(true);
+            let flags = Flags {
+                lookup: Some(id),
+                ..flags
+            };
             self.selection = Some(SelectionRequest {
                 _lifetime: lifetime,
                 started: Instant::now(),
@@ -747,7 +788,7 @@ impl App {
                 mode,
                 flags,
             });
-            self.log("selection_dispatched", None, None);
+            self.trace_event("selection_dispatched", None, None, Some(id));
             true
         } else {
             false
@@ -775,7 +816,12 @@ impl App {
         }
         if let Ok(path) = result {
             self.poll_pause = None;
-            self.log("selection_resolved", None, Some(pending.started.elapsed()));
+            self.trace_event(
+                "selection_resolved",
+                None,
+                Some(pending.started.elapsed()),
+                Some(id),
+            );
             let path = path.and_then(|item| safe_path(&item.into_path()).ok());
             self.open(
                 pending.mode,
@@ -850,11 +896,12 @@ impl App {
             Change::Close(id) => {
                 if let Some(window) = self.windows.remove(&id) {
                     self.log("close_acknowledged", Some(window.request), None);
+                    let request = window.request;
+                    let now = Instant::now();
                     drop(window);
+                    self.log("window_released", Some(request), Some(now.elapsed()));
                 }
-                self.tray.watch_active(
-                    self.selection.is_some() || !self.windows.is_empty() || self.workers.busy(),
-                );
+                self.update_watch();
                 Outcome::Applied
             }
             Change::Load { request, path } => {
@@ -882,6 +929,14 @@ impl App {
                     pdf_page: flags.pdf_page,
                     catalog: Arc::clone(&self.catalog),
                 });
+                if queued {
+                    self.trace_event(
+                        "render_dispatched",
+                        Some(request),
+                        Some(started.elapsed()),
+                        flags.lookup,
+                    );
+                }
                 let activate_table = document::matches(&path, &["csv", "tsv", "psv"])
                     && (origin == 0 || foreground() == origin);
                 let prompt_origin = if origin == 0 { foreground() } else { origin };
@@ -895,8 +950,12 @@ impl App {
                     window.pending_stamp = None;
                     window.stamp = None;
                     window.ui.set_actions(request, Vec::new());
-                    window.ui.set_picture(None, false, None);
-                    window.ui.set_content(&title, "Loading…");
+                    // Preserve the current PDF surface and keyboard focus while a page turns.
+                    if !queued || flags.pdf_page == 0 || !window.ui.showing_pdf() {
+                        window.ui.set_page(None);
+                        window.ui.set_picture(None, false, None);
+                        window.ui.set_content(&title, "Loading…");
+                    }
                     if flags.topmost {
                         window.ui.set_topmost(true);
                     }
@@ -963,6 +1022,14 @@ impl App {
                     window.ui.activate_interactive(prompt_origin);
                 }
                 self.log("preview_visible", Some(request), Some(started.elapsed()));
+                if self.trace.is_some()
+                    && self
+                        .windows
+                        .get(&request.window)
+                        .is_some_and(|w| w.ui.flush_paint())
+                {
+                    self.log("shell_painted", Some(request), Some(started.elapsed()));
+                }
                 self.tray.watch_active(true);
                 if !queued {
                     if let Some(window) = self.windows.get(&request.window) {
@@ -976,6 +1043,15 @@ impl App {
                 Outcome::Applied
             }
         }
+    }
+
+    fn update_watch(&mut self) {
+        self.tray.watch_active(
+            self.selection.is_some()
+                || self.controller.active().is_some()
+                || (self.settings.auto_reload && !self.windows.is_empty())
+                || self.workers.busy(),
+        );
     }
 
     fn tick(&mut self) {
@@ -999,9 +1075,7 @@ impl App {
             );
         }
         self.workers.check_deadlines(Instant::now());
-        self.tray.watch_active(
-            self.selection.is_some() || !self.windows.is_empty() || self.workers.busy(),
-        );
+        self.update_watch();
         if self.controller.active().is_some() {
             self.select(foreground(), OpenMode::Switch, Flags::default(), true);
         }
@@ -1248,6 +1322,7 @@ impl App {
             let is_pinned = self.controller.pin(id);
             window.ui.set_pinned(is_pinned);
             let request = window.request;
+            self.update_watch();
             self.log(
                 if is_pinned {
                     "preview_pinned"
@@ -1329,7 +1404,10 @@ impl App {
             tray::MUTE_VIDEOS | tray::AUTO_RELOAD | tray::CLOSE_ON_FOCUS | tray::TOPMOST => {
                 match action {
                     tray::MUTE_VIDEOS => self.settings.mute_videos = !self.settings.mute_videos,
-                    tray::AUTO_RELOAD => self.settings.auto_reload = !self.settings.auto_reload,
+                    tray::AUTO_RELOAD => {
+                        self.settings.auto_reload = !self.settings.auto_reload;
+                        self.update_watch();
+                    }
                     tray::CLOSE_ON_FOCUS => {
                         self.settings.close_on_lost_focus = !self.settings.close_on_lost_focus
                     }
@@ -1439,12 +1517,21 @@ impl App {
     }
 
     fn log(&mut self, name: &str, request: Option<RequestId>, duration: Option<Duration>) {
+        self.trace_event(name, request, duration, None)
+    }
+    fn trace_event(
+        &mut self,
+        name: &str,
+        request: Option<RequestId>,
+        duration: Option<Duration>,
+        lookup: Option<u64>,
+    ) {
         if let Some(file) = &mut self.trace {
             let _ = writeln!(
                 file,
                 "{}",
                 serde_json::json!({
-                    "event": name,
+                    "event": name,"lookup":lookup,
                     "time_us": self.started.elapsed().as_micros(),
                     "window": request.map(|id| id.window),
                     "generation": request.map(|id| id.generation),

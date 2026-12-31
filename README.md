@@ -23,7 +23,7 @@ python scripts/platform-probe.py --require-pdfium
 
 For a build without PDFium, omit both Python commands. The staging script downloads the pinned runtime and license notices. Without a verified DLL, basic PDF previews use Windows.Data.Pdf. The [platform probe](scripts/platform-probe.py) can also inspect a build without requiring PDFium when run without arguments.
 
-In Explorer, select a file and press Space. Use the tray menu to choose a file, open settings, reload settings, restart or quit. The preview exposes native window controls, pin, default open and a More menu. F5 reloads, F11 toggles fullscreen, and Escape closes the active preview. With the default settings, holding Space for at least 500 ms closes the transient preview on release.
+In Explorer, select a file and press Space. Use the tray menu to choose a file, open settings, reload settings, restart or quit. One compact row contains Always on top and Pin on the left, the current filename in the middle and Open, More and the window controls on the right. Minimize is available when the taskbar entry is enabled. F6 focuses Pin. In a CSV preview, F6 returns from the toolbar to the table. F5 reloads, F11 toggles fullscreen, and Escape closes the active preview. With the default settings, holding Space for at least 500 ms closes the transient preview on release.
 
 A second invocation sends its command to the current per-user Windows session. The public controls are `--toggle`, `--invoke`, `--switch`, `--close`, `--reload`, `--fullscreen`, `--open`, `--forget`, `--settings`, `--reload-settings`, `--show-tray` and `--quit`. Pass a path as the first argument with optional `--top` or `--pin` to request a combined preview action.
 
@@ -45,11 +45,15 @@ Keep `rusty-quicklook-thumbnail.exe` beside the app for archive previews too. Th
 
 Input is capped at 32 MiB. Listings are limited to 20,000 entries, 24 path components and a 2 MiB reply. The caption flags skipped or truncated entries. A listing is a metadata preview and does not verify the integrity of every member.
 
+## PDF previews
+
+The floating toolbar shows the current page, page count, zoom and fit controls. Zoom is relative to the fitted page. Use Page Up and Page Down or scroll to turn pages. Ctrl+wheel changes zoom. Page turns keep the zoom level. The toolbar hides after 2.2 seconds of inactivity when the pointer and keyboard focus are elsewhere. Moving the pointer over the page or pressing Tab restores it without moving the document.
+
 ## Image previews
 
 The image canvas fits the preview to the window. Scroll to zoom and drag the enlarged image to pan. **More** offers fit, zoom, white background, copy and PNG export. Static images support inversion. Animations offer pause and play, and start paused when Windows client area animation is disabled. Copy and export use the current decoded frame at preview resolution.
 
-The [extension list](src/thumbnail.rs) includes JPEG, PNG, GIF, WebP, BMP, ICO, TIFF, APNG and additional raster formats. SVG rendering supports vector geometry with external resources, embedded image references and text disabled. Camera formats use an embedded JPEG when available. The caption shows dimensions, orientation and applicable frame or scaling details. Files above 32 MiB or outside the decoder budgets return to file information. Large animations may show just their first frame.
+The [extension list](src/thumbnail.rs) includes JPEG, PNG, GIF, WebP, BMP, ICO, TIFF, APNG and additional raster formats. SVG rendering supports vector geometry with external resources, embedded image references and text disabled. Camera formats use an embedded JPEG when available. The More menu shows dimensions, orientation and applicable frame or scaling details. Files above 32 MiB or outside the decoder budgets return to file information. Large animations may show just their first frame.
 
 ## Text previews
 

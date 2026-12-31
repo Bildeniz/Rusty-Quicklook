@@ -122,7 +122,11 @@ unsafe extern "system" fn callback(code: i32, message: WPARAM, data: LPARAM) -> 
             };
             SINK.with(|slot| {
                 if let Some(sink) = slot.borrow().as_ref() {
-                    let _ = sink.send(Event::Key(next_sequence(), event));
+                    let _ = sink.send(Event::Key(
+                        next_sequence(),
+                        event,
+                        std::time::Instant::now(),
+                    ));
                 }
             });
         }

@@ -35,10 +35,78 @@ fn modified(ticks: u64) -> String {
     {
         return "Unavailable".into();
     }
+    use windows_sys::Win32::Globalization::{DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx};
+    let mut date = [0u16; 128];
+    let mut time = [0u16; 128];
+    // SAFETY: null locale selects the current user's regional preferences.
+    let (d, t) = unsafe {
+        (
+            GetDateFormatEx(
+                null(),
+                DATE_SHORTDATE,
+                &local,
+                null(),
+                date.as_mut_ptr(),
+                date.len() as i32,
+                null(),
+            ),
+            GetTimeFormatEx(
+                null(),
+                0,
+                &local,
+                null(),
+                time.as_mut_ptr(),
+                time.len() as i32,
+            ),
+        )
+    };
+    if d > 1 && t > 1 {
+        return format!(
+            "{} {}",
+            String::from_utf16_lossy(&date[..d as usize - 1]),
+            String::from_utf16_lossy(&time[..t as usize - 1])
+        );
+    }
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond
     )
+}
+
+fn integer(value: u128) -> String {
+    use windows_sys::Win32::Globalization::{
+        GetLocaleInfoEx, GetNumberFormatEx, LOCALE_SDECIMAL, LOCALE_STHOUSAND, NUMBERFMTW,
+    };
+    let plain = value.to_string();
+    if value < 1000 {
+        return plain;
+    }
+    let input: Vec<u16> = plain.encode_utf16().chain([0]).collect();
+    let mut formatted = [0u16; 128];
+    // SAFETY: null locale uses the user's defaults. All buffers live through the calls.
+    let n = unsafe {
+        let mut decimal = [0u16; 8];
+        let mut thousand = [0u16; 8];
+        if GetLocaleInfoEx(null(), LOCALE_STHOUSAND, thousand.as_mut_ptr(), 8) == 0
+            || GetLocaleInfoEx(null(), LOCALE_SDECIMAL, decimal.as_mut_ptr(), 8) == 0
+        {
+            return plain;
+        }
+        let fmt = NUMBERFMTW {
+            NumDigits: 0,
+            LeadingZero: 1,
+            Grouping: 3,
+            lpDecimalSep: decimal.as_mut_ptr(),
+            lpThousandSep: thousand.as_mut_ptr(),
+            NegativeOrder: 1,
+        };
+        GetNumberFormatEx(null(), 0, input.as_ptr(), &fmt, formatted.as_mut_ptr(), 128)
+    };
+    if n > 1 {
+        String::from_utf16_lossy(&formatted[..n as usize - 1])
+    } else {
+        plain
+    }
 }
 
 fn size(bytes: u128) -> String {
@@ -46,7 +114,7 @@ fn size(bytes: u128) -> String {
         return if bytes == 1 {
             "1 byte".into()
         } else {
-            format!("{bytes} bytes")
+            format!("{} bytes", integer(bytes))
         };
     }
     let mut value = bytes as f64 / 1024.0;
@@ -58,7 +126,25 @@ fn size(bytes: u128) -> String {
         unit = next;
         value /= 1024.0;
     }
-    format!("{value:.2} {unit} ({bytes} bytes)")
+    use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SDECIMAL};
+    let mut decimal = [0u16; 8];
+    // SAFETY: decimal is a writable UTF-16 buffer.
+    let count = unsafe {
+        GetLocaleInfoEx(
+            null(),
+            LOCALE_SDECIMAL,
+            decimal.as_mut_ptr(),
+            decimal.len() as i32,
+        )
+    };
+    let mut number = format!("{value:.2}");
+    if count > 1 {
+        number = number.replace(
+            '.',
+            &String::from_utf16_lossy(&decimal[..count as usize - 1]),
+        );
+    }
+    format!("{number} {unit} ({} bytes)", integer(bytes))
 }
 
 fn root(path: &Path) -> bool {
@@ -156,9 +242,9 @@ impl Scan {
             let _ = write!(
                 text,
                 "\r\nContains: {} file{}, {} folder{}\r\nSize: {}",
-                self.files,
+                integer(self.files as u128),
                 suffix(self.files),
-                self.folders,
+                integer(self.folders as u128),
                 suffix(self.folders),
                 size(self.bytes)
             );
@@ -326,7 +412,7 @@ mod tests {
         fs::create_dir(path.join("child")).unwrap();
         fs::write(path.join("child").join("bin"), [1; 1024]).unwrap();
         let text = describe(path, &meta, Some(&run()));
-        assert!(text.contains("2 files, 1 folder\r\nSize: 1.00 KiB (1024 bytes)"));
+        assert!(text.contains(&format!("2 files, 1 folder\r\nSize: {}", size(1024))));
         assert!(!text.contains("Calculating"));
         assert_eq!(size(1), "1 byte");
     }

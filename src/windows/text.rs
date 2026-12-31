@@ -179,7 +179,7 @@ fn highlight(out: &mut String, mut s: &str) {
     }
 }
 
-fn format_page(reader: &Reader, palette: Option<Palette>) -> String {
+fn format_page(reader: &Reader, palette: Option<Palette>, scale: u32) -> String {
     let mut out = String::from(
         r"{\rtf1\ansi\uc1{\fonttbl{\f0\fmodern Consolas;}{\f1\fswiss Segoe UI;}}{\colortbl;",
     );
@@ -205,7 +205,12 @@ fn format_page(reader: &Reader, palette: Option<Palette>) -> String {
         .unwrap();
     }
     let o = reader.options;
-    write!(out, "}}\\f0\\fs{}\\cf1 ", o.font_size.clamp(8, 48) * 3 / 2).unwrap();
+    write!(
+        out,
+        "}}\\f0\\fs{}\\cf1 ",
+        u32::from(o.font_size.clamp(8, 48)) * 3 * scale / 200
+    )
+    .unwrap();
     if reader.rtl {
         out.push_str("\\rtlpar\\qr ");
     }
@@ -236,7 +241,7 @@ pub(super) fn refresh(state: &WindowState) {
     };
     let Some(r) = slot.as_ref() else { return };
     let palette = state.palette.get();
-    let rtf = format_page(r, palette);
+    let rtf = format_page(r, palette, state.text_scale.get());
     // SETTEXTEX contains two DWORDs, ST_DEFAULT and CP_ACP. The generated
     // stream is ASCII with signed Unicode escapes.
     let params = [0u32, 0];
@@ -253,6 +258,7 @@ pub(super) fn refresh(state: &WindowState) {
                 false,
             );
             SetWindowTextW(state.controls.get().heading, heading.as_ptr());
+            chrome::title_changed(state.hwnd.get(), state);
         }
         SendMessageW(r.edit, WM_SETREDRAW, 0, 0);
         SendMessageW(

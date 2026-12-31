@@ -117,6 +117,7 @@ impl PreviewWindow {
                 };
                 SendMessageW(list, LVM_INSERTCOLUMNW, i, (&raw const col) as isize);
             }
+            grid::theme_list_header(list);
             ShowWindow(state.controls.get().content, SW_HIDE);
             state.browser.replace(Some(Browser {
                 list,
@@ -157,7 +158,7 @@ pub(super) fn position(state: &WindowState, rect: RECT) {
     let Some(list) = state.browser.borrow().as_ref().map(|b| b.list) else {
         return;
     };
-    let px = |x| scaled(x, state.dpi.get());
+    let px = |x| scaled(x, state.ui_dpi());
     let w = rect.right - rect.left;
     // SAFETY: all layout messages target this window's live child.
     unsafe {
@@ -195,6 +196,7 @@ fn refresh(state: &WindowState) {
     // SAFETY: no mutable tree borrow remains across synchronous display callbacks.
     unsafe {
         SetWindowTextW(state.controls.get().heading, wide(&title, false).as_ptr());
+        chrome::title_changed(state.hwnd.get(), state);
         SendMessageW(list, LVM_SETITEMCOUNT, count, 0);
         let item = LVITEMW {
             state: LVIS_SELECTED | LVIS_FOCUSED,

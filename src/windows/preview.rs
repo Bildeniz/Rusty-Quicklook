@@ -18,9 +18,9 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
     COLOR_WINDOWTEXT, CreateFontW, CreateSolidBrush, DC_BRUSH, DEFAULT_CHARSET, DEFAULT_GUI_FONT,
-    DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-    DrawFocusRect, DrawTextW, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW, GetStockObject,
-    GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT, HMONITOR, InvalidateRect,
+    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FW_NORMAL,
+    FW_SEMIBOLD, FillRect, FrameRect, GetMonitorInfoW, GetStockObject, GetSysColor,
+    GetSysColorBrush, HBRUSH, HDC, HFONT, HMONITOR, InflateRect, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
     RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SelectObject,
     SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT,
@@ -28,13 +28,13 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::SystemServices::{
-    SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX, SS_NOTIFY, SS_OWNERDRAW,
+    SS_CENTER, SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX, SS_NOTIFY, SS_OWNERDRAW,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_LINEINDEX, EM_SCROLLCARET, EM_SETMARGINS, EM_SETSEL, ODS_FOCUS,
-    ODS_HOTLIGHT, ODS_NOFOCUSRECT, ODS_SELECTED, ODT_BUTTON,
+    ODS_HOTLIGHT, ODS_SELECTED, ODT_BUTTON,
 };
 use windows_sys::Win32::UI::Controls::{EM_GETLINECOUNT, ShowScrollBar};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
@@ -44,12 +44,19 @@ use windows_sys::w;
 
 #[path = "archive_list.rs"]
 mod archive_list;
+#[path = "chrome.rs"]
+mod chrome;
 #[path = "grid.rs"]
 mod grid;
 #[path = "locale.rs"]
 mod locale;
+#[cfg(test)]
+#[path = "ownership_tests.rs"]
+mod ownership_tests;
 #[path = "password.rs"]
 mod password;
+#[path = "pdf_bar.rs"]
+mod pdf_bar;
 #[path = "picture.rs"]
 mod picture;
 #[path = "text.rs"]
@@ -62,8 +69,8 @@ use rusty_quicklook::settings::TextSettings;
 
 const CLASS_NAME: &str = "RustyQuicklook.NativePreview";
 const CLASS_NAME_WIDE: *const u16 = w!("RustyQuicklook.NativePreview");
-const HEADER_HEIGHT: i32 = 36;
-const TOPMOST_WIDTH: i32 = 91;
+const HEADER_HEIGHT: i32 = 40;
+const MINIMIZE: usize = 22;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Palette {
@@ -78,7 +85,7 @@ struct Palette {
 }
 
 const LIGHT: Palette = Palette {
-    header: rgb(246, 248, 251),
+    header: rgb(250, 251, 252),
     canvas: rgb(255, 255, 255),
     text: rgb(34, 43, 57),
     rule: rgb(216, 222, 231),
@@ -89,14 +96,14 @@ const LIGHT: Palette = Palette {
 };
 
 const DARK: Palette = Palette {
-    header: rgb(33, 41, 53),
-    canvas: rgb(24, 30, 40),
+    header: rgb(37, 41, 47),
+    canvas: rgb(25, 28, 32),
     text: rgb(230, 236, 245),
-    rule: rgb(55, 66, 83),
+    rule: rgb(56, 63, 72),
     hover: rgb(48, 60, 77),
     pressed: rgb(60, 74, 95),
-    active: rgb(45, 67, 101),
-    active_text: rgb(205, 226, 255),
+    active: rgb(33, 72, 104),
+    active_text: rgb(131, 206, 255),
 };
 
 const fn rgb(red: u8, green: u8, blue: u8) -> u32 {
@@ -187,6 +194,9 @@ struct Controls {
     pin: HWND,
     topmost: HWND,
     more: HWND,
+    minimize: HWND,
+    maximize: HWND,
+    close: HWND,
     heading: HWND,
     item_name: HWND,
     art: HWND,
@@ -203,6 +213,9 @@ struct WindowState {
     id: WindowId,
     request: Cell<RequestId>,
     actions: RefCell<Vec<MenuAction>>,
+    page: Cell<Option<(u32, u32)>>,
+    pdf_bar: pdf_bar::Bar,
+    chrome: chrome::Chrome,
     animation: Cell<usize>,
     picture: RefCell<Option<picture::Picture>>,
     online: Cell<bool>,
@@ -226,6 +239,7 @@ struct WindowState {
     surface: Cell<HBRUSH>,
     content_surface: Cell<HBRUSH>,
     dpi: Cell<u32>,
+    text_scale: Cell<u32>,
     topmost: Cell<bool>,
     pinned: Cell<bool>,
     ready: Cell<bool>,
@@ -233,7 +247,116 @@ struct WindowState {
     restore_window: Cell<Option<RestoreWindow>>,
 }
 
+impl WindowState {
+    fn ui_dpi(&self) -> u32 {
+        self.dpi.get() * self.text_scale.get() / 100
+    }
+    fn pdf_background(&self) -> Option<u32> {
+        (self.page.get().is_some() && self.palette.get() == Some(LIGHT))
+            .then_some(rgb(230, 234, 237))
+    }
+
+    fn announce_topmost(&self) {
+        let button = self.controls.get().topmost;
+        let caption = if self.topmost.get() {
+            self.labels.topmost_on
+        } else {
+            self.labels.topmost_off
+        };
+        // SAFETY: the controls are native buttons on the owner thread.
+        unsafe {
+            SetWindowTextW(button, wide(caption, false).as_ptr());
+            announce(button);
+        }
+    }
+}
+fn announce(hwnd: HWND) {
+    // SAFETY: sends an accessibility notification for the control itself.
+    unsafe {
+        windows_sys::Win32::UI::Accessibility::NotifyWinEvent(
+            EVENT_OBJECT_NAMECHANGE,
+            hwnd,
+            OBJID_CLIENT,
+            0,
+        )
+    }
+}
+fn text_scale() -> u32 {
+    let mut value = 100u32;
+    let mut size = 4;
+    // SAFETY: request a DWORD into a DWORD-sized buffer.
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Accessibility"),
+            w!("TextScaleFactor"),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        );
+    }
+    value.clamp(100, 225)
+}
+fn motion_allowed() -> bool {
+    let mut enabled = 0i32;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes a BOOL.
+    unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0) != 0
+            && enabled != 0
+    }
+}
+fn update_motion(hwnd: HWND, state: &WindowState) {
+    let motion = motion_allowed();
+    let disable = i32::from(!motion || !state.options.get().show_transition);
+    // SAFETY: DWM copies the BOOL during this call.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            (&raw const disable).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
+    if !motion
+        && let Ok(mut picture) = state.picture.try_borrow_mut()
+        && let Some(p) = picture.as_mut()
+    {
+        p.playing = false;
+        let id = state.animation.get();
+        if id != 0 {
+            unsafe {
+                KillTimer(hwnd, id);
+            }
+        }
+    }
+}
+
 impl PreviewWindow {
+    pub fn toolbar_focus(&self) -> bool {
+        let controls = self.state.controls.get();
+        let focus = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        !focus.is_null()
+            && ([
+                controls.open,
+                controls.more,
+                controls.topmost,
+                controls.pin,
+                controls.maximize,
+                controls.minimize,
+                controls.close,
+            ]
+            .contains(&focus)
+                || pdf_bar::focused(&self.state))
+    }
+    pub fn invoke_focused_button(&self) {
+        if self.toolbar_focus() {
+            unsafe {
+                let focus = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+                PostMessageW(focus, BM_CLICK, 0, 0);
+            }
+        }
+    }
     pub fn create(
         origin: isize,
         id: WindowId,
@@ -256,6 +379,9 @@ impl PreviewWindow {
                 generation: 0,
             }),
             actions: RefCell::default(),
+            page: Cell::new(None),
+            pdf_bar: Default::default(),
+            chrome: Default::default(),
             animation: Cell::new(0),
             picture: RefCell::default(),
             online: Cell::new(false),
@@ -280,6 +406,7 @@ impl PreviewWindow {
             surface: Cell::new(null_mut()),
             content_surface: Cell::new(null_mut()),
             dpi: Cell::new(dpi),
+            text_scale: Cell::new(text_scale()),
             topmost: Cell::new(options.topmost),
             pinned: Cell::new(false),
             ready: Cell::new(false),
@@ -346,15 +473,11 @@ impl PreviewWindow {
             ] {
                 windows_sys::Win32::UI::Shell::SetWindowSubclass(child, Some(file_mouse), 1, 0);
             }
-            window.state.dpi.set(dpi_for_window(hwnd));
+            finish_initial_placement(hwnd, &window.state, dpi);
+            chrome::install(hwnd, &window.state);
             apply_theme(hwnd, &window.state);
-            let no_transition = i32::from(!options.show_transition);
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
-                (&raw const no_transition).cast(),
-                size_of::<i32>() as u32,
-            );
+            window.state.announce_topmost();
+            update_motion(hwnd, &window.state);
             update_fonts(&window.state);
             layout(hwnd, &window.state);
         }
@@ -396,6 +519,18 @@ impl PreviewWindow {
         self.state.hwnd.get() as isize
     }
 
+    pub fn flush_paint(&self) -> bool {
+        // SAFETY: only called on the UI thread for a live preview during profiling.
+        unsafe {
+            IsWindowVisible(self.hwnd() as HWND) != 0
+                && RedrawWindow(
+                    self.hwnd() as HWND,
+                    null(),
+                    null_mut(),
+                    RDW_ALLCHILDREN | RDW_UPDATENOW,
+                ) != 0
+        }
+    }
     pub fn show(&self) {
         let hwnd = self.state.hwnd.get();
         if hwnd.is_null() {
@@ -434,6 +569,37 @@ impl PreviewWindow {
 
     pub fn is_online_only(&self) -> bool {
         self.state.online.get()
+    }
+
+    // Page turns retain the native window, zoom and focus. Only replace the
+    // pixels and status, avoiding relayout and synchronous redraws of 16 HWNDs.
+    pub fn turn_to(&self, title: &str, page: (u32, u32), image: super::design::Image) -> bool {
+        let s = &self.state;
+        let Some(mut next) = picture::Picture::image(image) else {
+            return false;
+        };
+        if let Some(old) = s.picture.borrow().as_ref() {
+            next.zoom = old.zoom;
+            next.light = old.light;
+        }
+        s.picture.replace(Some(next));
+        s.page.set(Some(page));
+        let (current, total) = page;
+        pdf_bar::update_page(s, current, total);
+        pdf_bar::wake(s);
+        let caption = wide(&format!("Page {current} of {total}  ·  {title}"), false);
+        // SAFETY: the controller accepted this generation on the UI thread.
+        unsafe {
+            InvalidateRect(s.controls.get().art, null(), 0);
+            SetWindowTextW(s.hwnd.get(), caption.as_ptr());
+        }
+        true
+    }
+    pub fn set_page(&self, page: Option<(u32, u32)>) {
+        self.state.page.set(page);
+    }
+    pub fn showing_pdf(&self) -> bool {
+        self.state.page.get().is_some()
     }
 
     pub fn set_picture(
@@ -523,25 +689,21 @@ impl PreviewWindow {
             },
             false,
         );
-        let heading = if picture::full(&self.state) {
-            Some(wide(
+        let caption = self.state.page.get().map(|(n, total)| {
+            wide(
                 &format!(
-                    "{}  ·  {text}",
+                    "Page {n} of {total}  ·  {}",
                     String::from_utf16_lossy(&title[..title.len() - 1])
                 ),
                 false,
-            ))
-        } else {
-            None
-        };
+            )
+        });
         let text = wide(text, true);
-        // SAFETY: the owner has live child handles and each buffer is NUL terminated.
+        // SAFETY: child controls and the strings live through these synchronous calls.
         unsafe {
-            SetWindowTextW(hwnd, title.as_ptr());
-            SetWindowTextW(
-                controls.heading,
-                heading.as_ref().unwrap_or(&title).as_ptr(),
-            );
+            SetWindowTextW(hwnd, caption.as_ref().unwrap_or(&title).as_ptr());
+            SetWindowTextW(controls.heading, title.as_ptr());
+            chrome::title_changed(hwnd, &self.state);
             if has_picture {
                 SetWindowTextW(controls.item_name, title.as_ptr());
             }
@@ -569,6 +731,7 @@ impl PreviewWindow {
         // SAFETY: the control is owned by this live window and label is NUL terminated.
         unsafe {
             SetWindowTextW(pin, label.as_ptr());
+            announce(pin);
             RedrawWindow(pin, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
         }
     }
@@ -577,6 +740,7 @@ impl PreviewWindow {
         let hwnd = self.state.hwnd.get();
         if !hwnd.is_null() {
             self.state.topmost.set(topmost);
+            self.state.announce_topmost();
             // SAFETY: the preview HWND is live on its owning thread.
             unsafe {
                 SetWindowPos(
@@ -621,15 +785,8 @@ impl PreviewWindow {
         if previous.topmost != topmost {
             self.set_topmost(topmost);
         }
-        let suppress_transition = i32::from(!show_transition);
-        // SAFETY: the HWND belongs to this thread and the value is live over the DWM call.
+        update_motion(hwnd, &self.state);
         unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
-                (&raw const suppress_transition).cast(),
-                size_of::<i32>() as u32,
-            );
             apply_theme(hwnd, &self.state);
             RedrawWindow(
                 hwnd,
@@ -703,7 +860,7 @@ impl Drop for PreviewWindow {
 
 fn turn_page(s: &WindowState, back: bool) -> bool {
     let items = s.actions.borrow();
-    let mut pdf = false;
+    let mut pdf = s.page.get().is_some();
     for entry in items.iter() {
         match entry.action {
             Action::Navigate {
@@ -735,14 +892,36 @@ pub fn translate_dialog_message(message: &MSG) -> bool {
     // SAFETY: MSG was obtained from the current thread's Win32 queue. The class
     // check confines IsDialogMessageW to windows that use this layout.
     unsafe {
-        if message.wParam != VK_TAB as usize {
+        let toolbar =
+            message.wParam == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F6 as usize;
+        if !toolbar && message.wParam != VK_TAB as usize {
             return grid::shortcut(message) || text::shortcut(message);
         }
         let root = GetAncestor(message.hwnd, GA_ROOT);
         let mut name = [0u16; 64];
         let len = GetClassNameW(root, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
-        name[..len].iter().copied().eq(CLASS_NAME.encode_utf16())
-            && IsDialogMessageW(root, message) != 0
+        if !name[..len].iter().copied().eq(CLASS_NAME.encode_utf16()) {
+            return false;
+        }
+        if toolbar {
+            if message.lParam & (1 << 30) == 0 {
+                let pin = GetDlgItem(root, PIN as i32);
+                let list = GetDlgItem(root, 60);
+                if !list.is_null()
+                    && [PIN, TOPMOST, OPEN, MORE].contains(&(GetDlgCtrlID(message.hwnd) as usize))
+                {
+                    SetFocus(list);
+                } else {
+                    SetFocus(pin);
+                }
+            }
+            return true;
+        }
+        if let Some(state) = (GetWindowLongPtrW(root, GWLP_USERDATA) as *const WindowState).as_ref()
+        {
+            pdf_bar::wake(state);
+        }
+        IsDialogMessageW(root, message) != 0
     }
 }
 
@@ -795,6 +974,9 @@ unsafe extern "system" fn window_proc(
             return DefWindowProcW(hwnd, message, wparam, lparam);
         };
 
+        if let Some(result) = chrome::message(hwnd, state, message, wparam, lparam) {
+            return result;
+        }
         match message {
             WM_NCDESTROY => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -867,13 +1049,19 @@ unsafe extern "system" fn window_proc(
             }
             WM_SIZE => {
                 layout(hwnd, state);
+                // The parent paints the separators between moving caption controls.
+                let mut header = RECT::default();
+                if GetClientRect(hwnd, &mut header) != 0 {
+                    header.bottom = header.bottom.min(chrome::height(state));
+                    InvalidateRect(hwnd, &header, 1);
+                }
                 return 0;
             }
             WM_GETMINMAXINFO => {
                 let sizes = &mut *(lparam as *mut MINMAXINFO);
                 let dpi = state.dpi.get();
-                sizes.ptMinTrackSize.x = scaled(360, dpi);
-                sizes.ptMinTrackSize.y = scaled(225, dpi);
+                sizes.ptMinTrackSize.x = scaled(376, dpi);
+                sizes.ptMinTrackSize.y = scaled(235, dpi);
                 return 0;
             }
             WM_DPICHANGED => {
@@ -882,13 +1070,30 @@ unsafe extern "system" fn window_proc(
                     state.dpi.set(dpi);
                 }
                 update_fonts(state);
+                chrome::title_changed(hwnd, state);
                 refit(hwnd, state, Some(*(lparam as *const RECT)));
                 layout(hwnd, state);
+                // Repaint the final layout even when Windows keeps the window maximized.
+                RedrawWindow(
+                    hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
                 return 0;
             }
             WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
                 if message == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA as usize {
                     refit(hwnd, state, None);
+                }
+                if message == WM_SETTINGCHANGE {
+                    update_motion(hwnd, state);
+                    let scale = text_scale();
+                    if state.text_scale.replace(scale) != scale {
+                        update_fonts(state);
+                        chrome::title_changed(hwnd, state);
+                        layout(hwnd, state);
+                    }
                 }
                 apply_theme(hwnd, state);
                 RedrawWindow(
@@ -900,17 +1105,28 @@ unsafe extern "system" fn window_proc(
             }
             WM_ERASEBKGND => {
                 paint_surfaces(hwnd, state, wparam as HDC);
+                pdf_bar::surface(state, wparam as HDC);
                 return 1;
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 let dc = wparam as HDC;
                 let controls = state.controls.get();
-                if lparam as HWND == controls.heading {
+                if lparam as HWND == controls.heading || GetDlgCtrlID(lparam as HWND) == 61 {
                     let text = state
                         .palette
                         .get()
                         .map_or_else(|| GetSysColor(COLOR_WINDOWTEXT), |palette| palette.text);
-                    SetBkMode(dc, TRANSPARENT as i32);
+                    if message == WM_CTLCOLOREDIT {
+                        SetBkColor(
+                            dc,
+                            state
+                                .palette
+                                .get()
+                                .map_or_else(|| GetSysColor(COLOR_WINDOW), |p| p.header),
+                        );
+                    } else {
+                        SetBkMode(dc, TRANSPARENT as i32);
+                    }
                     SetTextColor(dc, text);
                     let brush = state.surface.get();
                     return (if brush.is_null() {
@@ -924,7 +1140,7 @@ unsafe extern "system" fn window_proc(
                     || state.prompt.get().is_some_and(|[label, input, _]| {
                         lparam as HWND == label || lparam as HWND == input
                     })
-                    || GetDlgCtrlID(lparam as HWND) == 65)
+                    || matches!(GetDlgCtrlID(lparam as HWND), 62 | 65 | 66))
                     && let Some(palette) = state.palette.get()
                 {
                     SetBkColor(dc, palette.canvas);
@@ -939,6 +1155,9 @@ unsafe extern "system" fn window_proc(
             WM_NOTIFY if lparam != 0 && archive_list::notify(state, lparam) => return 0,
             WM_DRAWITEM if lparam != 0 => {
                 let item = &*(lparam as *const DRAWITEMSTRUCT);
+                if pdf_bar::paint(state, item) {
+                    return 1;
+                }
                 if item.CtlID == ART as u32 {
                     picture::paint(state, item);
                     return 1;
@@ -948,7 +1167,11 @@ unsafe extern "system" fn window_proc(
                     return 1;
                 }
             }
+            WM_MOUSEMOVE => pdf_bar::wake(state),
             WM_TIMER => {
+                if pdf_bar::timeout(state, wparam) {
+                    return 0;
+                }
                 picture::tick(state, wparam);
                 return 0;
             }
@@ -960,6 +1183,13 @@ unsafe extern "system" fn window_proc(
                 if delta != 0 {
                     picture::command(state, if delta > 0 { ZOOM_IN } else { ZOOM_OUT });
                 }
+                return 0;
+            }
+            WM_COMMAND
+                if wparam & 0xffff == 61
+                    && matches!((wparam >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) =>
+            {
+                InvalidateRect(hwnd, null(), 1);
                 return 0;
             }
             WM_COMMAND if lparam != 0 && wparam >> 16 == BN_CLICKED as usize => {
@@ -1042,6 +1272,11 @@ unsafe fn run_command(hwnd: HWND, state: &WindowState, command: usize) {
     let request = state.request.get();
     let dispatch = |action| emit(state, |_| PreviewEvent::Viewer(request, action));
     match command {
+        81..=87 => pdf_bar::command(state, command),
+        MINIMIZE if state.options.get().show_in_taskbar => unsafe {
+            ShowWindow(hwnd, SW_MINIMIZE);
+        },
+        MAXIMIZE if state.restore_window.get().is_some() => emit(state, PreviewEvent::Fullscreen),
         OPEN => dispatch(Action::Open),
         PIN => emit(state, PreviewEvent::Pin),
         OPEN_WITH => dispatch(Action::OpenWith),
@@ -1080,6 +1315,7 @@ unsafe fn run_command(hwnd: HWND, state: &WindowState, command: usize) {
             } != 0
             {
                 state.topmost.set(topmost);
+                state.announce_topmost();
                 unsafe { InvalidateRect(state.controls.get().topmost, null(), 0) };
             }
         }
@@ -1129,6 +1365,18 @@ unsafe fn more_menu(hwnd: HWND, state: &WindowState) -> usize {
         }
         if picture::has_thumbnail(state) {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            if picture::full(state) && state.page.get().is_none() {
+                let mut metadata = [0u16; 256];
+                let count =
+                    GetWindowTextW(state.controls.get().content, metadata.as_mut_ptr(), 256);
+                if count > 0 {
+                    append(
+                        MF_GRAYED,
+                        0,
+                        &String::from_utf16_lossy(&metadata[..count as usize]),
+                    );
+                }
+            }
             append(0, ZOOM_IN, "Zoom in");
             append(0, ZOOM_OUT, "Zoom out");
             append(0, FIT, "Fit to window");
@@ -1248,10 +1496,13 @@ unsafe fn create_controls(
     let pin = child(w!("BUTTON"), labels.pin, button, PIN)?;
     let open = child(w!("BUTTON"), labels.open, button, OPEN)?;
     let more = child(w!("BUTTON"), labels.more, button, MORE)?;
+    let minimize = child(w!("BUTTON"), labels.minimize, button, MINIMIZE)?;
+    let maximize = child(w!("BUTTON"), labels.maximize, button, MAXIMIZE)?;
+    let close = child(w!("BUTTON"), labels.close, button, CLOSE)?;
     let heading = child(
         w!("STATIC"),
         labels.heading,
-        WS_VISIBLE | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX | SS_NOTIFY,
+        WS_VISIBLE | SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX | SS_NOTIFY,
         0,
     )?;
     let item_name = child(
@@ -1268,6 +1519,9 @@ unsafe fn create_controls(
         pin,
         topmost,
         more,
+        minimize,
+        maximize,
+        close,
         heading,
         item_name,
         art: child(
@@ -1293,69 +1547,20 @@ unsafe fn layout(hwnd: HWND, state: &WindowState) {
     if controls.content.is_null() {
         return;
     }
-    let px = |value| scaled(value, state.dpi.get());
+    let px = |value| scaled(value, state.ui_dpi());
     let mut bounds = RECT::default();
     // SAFETY: hwnd is the live parent and bounds is writable for GetClientRect.
     if unsafe { GetClientRect(hwnd, &mut bounds) } == 0 {
         return;
     }
-    let margin = px(9);
-    let button_height = px(28);
-    let button_top = px(3);
-    let gap = px(3);
-    let [open_width, pin_width, more_width] = state.labels.button_widths.map(px);
-    let topmost_width = px(TOPMOST_WIDTH);
-    let right = (bounds.right - margin).max(margin);
-    let open_left = (right - open_width - more_width - gap).max(margin);
-    let show_topmost = open_left - (margin + topmost_width + pin_width + gap) >= px(68);
-    let pin_left = margin + if show_topmost { topmost_width + gap } else { 0 };
-    let title_left = pin_left + pin_width + px(12);
-    let body_top = px(HEADER_HEIGHT + 10);
+    let margin = scaled(9, state.dpi.get());
+    let body_top = chrome::height(state) + margin;
     let body_width = (bounds.right - 2 * margin).max(0);
     let body_height = (bounds.bottom - body_top - margin).max(0);
 
     // SAFETY: all controls are direct children of the layout window.
     unsafe {
-        position_child(
-            controls.topmost,
-            margin,
-            button_top,
-            topmost_width,
-            button_height,
-            show_topmost,
-        );
-        MoveWindow(
-            controls.pin,
-            pin_left,
-            button_top,
-            pin_width,
-            button_height,
-            1,
-        );
-        MoveWindow(
-            controls.open,
-            open_left,
-            button_top,
-            open_width,
-            button_height,
-            1,
-        );
-        MoveWindow(
-            controls.more,
-            open_left + open_width + gap,
-            button_top,
-            more_width,
-            button_height,
-            1,
-        );
-        position_child(
-            controls.heading,
-            title_left,
-            button_top,
-            (open_left - title_left - px(10)).max(0),
-            button_height,
-            true,
-        );
+        chrome::layout(hwnd, state, bounds.right);
         let (art, mut text) = picture::bounds(state, margin, body_top, body_width, body_height);
         position_child(
             controls.art,
@@ -1442,7 +1647,7 @@ unsafe fn update_fonts(state: &WindowState) {
     if controls.content.is_null() {
         return;
     }
-    let dpi = state.dpi.get();
+    let dpi = state.ui_dpi();
     // SAFETY: font handles are selected into live child controls before the old
     // font is destroyed. A stock fallback font is never stored for deletion.
     unsafe {
@@ -1530,7 +1735,7 @@ unsafe fn paint_surfaces(hwnd: HWND, state: &WindowState, dc: HDC) {
         let fill = |rect: &RECT, brush: HBRUSH| {
             FillRect(dc, rect, if brush.is_null() { stock } else { brush });
         };
-        let split = bounds.bottom.min(scaled(HEADER_HEIGHT, state.dpi.get()));
+        let split = bounds.bottom.min(chrome::height(state));
         fill(
             &RECT {
                 bottom: split,
@@ -1538,13 +1743,33 @@ unsafe fn paint_surfaces(hwnd: HWND, state: &WindowState, dc: HDC) {
             },
             state.surface.get(),
         );
-        fill(
-            &RECT {
-                top: split,
-                ..bounds
-            },
-            state.content_surface.get(),
-        );
+        let body = RECT {
+            top: split,
+            ..bounds
+        };
+        if let Some(color) = state.pdf_background() {
+            let previous = SetDCBrushColor(dc, color);
+            fill(&body, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(dc, previous);
+        } else {
+            fill(&body, state.content_surface.get());
+        }
+        let focus = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+        if !focus.is_null() && GetParent(focus) == hwnd && GetDlgCtrlID(focus) == 61 {
+            let mut rect = RECT::default();
+            if GetWindowRect(focus, &mut rect) != 0 {
+                windows_sys::Win32::Graphics::Gdi::MapWindowPoints(
+                    null_mut(),
+                    hwnd,
+                    (&raw mut rect).cast(),
+                    2,
+                );
+                let width = scaled(3, state.dpi.get());
+                InflateRect(&mut rect, width, width);
+                focus_ring(dc, state, rect, width);
+            }
+        }
+        chrome::dividers(state, dc, bounds.right);
         if let Some(palette) = state.palette.get()
             && split > 0
         {
@@ -1560,59 +1785,32 @@ unsafe fn paint_surfaces(hwnd: HWND, state: &WindowState, dc: HDC) {
     }
 }
 
-unsafe fn paint_button(state: &WindowState, item: &DRAWITEMSTRUCT) {
-    let selected = item.itemState & ODS_SELECTED != 0;
-    let active = match item.CtlID as usize {
-        PIN => state.pinned.get(),
-        TOPMOST => state.topmost.get(),
-        _ => false,
-    };
-    let hot = item.itemState & ODS_HOTLIGHT != 0;
-    // SAFETY: the control and drawing context are borrowed for WM_DRAWITEM.
+unsafe fn focus_ring(dc: HDC, state: &WindowState, mut rect: RECT, width: i32) {
+    // SAFETY: the paint handler owns the DC and restores its previous brush color.
     unsafe {
-        let dc = item.hDC;
-        let (background, foreground) = match state.palette.get() {
-            Some(palette) if selected => (palette.pressed, palette.text),
-            Some(palette) if active => (palette.active, palette.active_text),
-            Some(palette) if hot => (palette.hover, palette.text),
-            Some(palette) => (palette.header, palette.text),
-            None if active || selected => (
-                GetSysColor(COLOR_HIGHLIGHT),
-                GetSysColor(COLOR_HIGHLIGHTTEXT),
-            ),
-            None => (GetSysColor(COLOR_BTNFACE), GetSysColor(COLOR_BTNTEXT)),
-        };
-        let old_brush = SetDCBrushColor(dc, background);
-        FillRect(dc, &item.rcItem, GetStockObject(DC_BRUSH));
-        SetDCBrushColor(dc, old_brush);
-
-        let font = state.font.get();
-        let font = if font.is_null() {
-            GetStockObject(DEFAULT_GUI_FONT)
-        } else {
-            font
-        };
-        let old_font = SelectObject(dc, font);
-        let old_text = SetTextColor(dc, foreground);
-        let old_mode = SetBkMode(dc, TRANSPARENT as i32);
-        let mut label = [0u16; 48];
-        let len = GetWindowTextW(item.hwndItem, label.as_mut_ptr(), label.len() as i32);
-        let mut text_bounds = item.rcItem;
-        DrawTextW(
-            dc,
-            label.as_mut_ptr(),
-            len,
-            &mut text_bounds,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        let color = state.palette.get().map_or_else(
+            || GetSysColor(COLOR_HIGHLIGHT),
+            |p| {
+                if p.canvas == DARK.canvas {
+                    rgb(98, 197, 255)
+                } else {
+                    rgb(0, 90, 190)
+                }
+            },
         );
-        SetBkMode(dc, old_mode);
-        SetTextColor(dc, old_text);
-        if !old_font.is_null() {
-            SelectObject(dc, old_font);
+        let previous = SetDCBrushColor(dc, color);
+        for _ in 0..width {
+            FrameRect(dc, &rect, GetStockObject(DC_BRUSH));
+            InflateRect(&mut rect, -1, -1);
         }
-        if item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
-            DrawFocusRect(dc, &item.rcItem);
-        }
+        SetDCBrushColor(dc, previous);
+    }
+}
+
+unsafe fn paint_button(state: &WindowState, item: &DRAWITEMSTRUCT) {
+    // SAFETY: draw request belongs to a live child of this window.
+    unsafe {
+        chrome::paint(state, item);
     }
 }
 
@@ -1667,8 +1865,9 @@ unsafe fn apply_theme(hwnd: HWND, state: &WindowState) {
                 }
             }
         }
+        chrome::backdrop(hwnd, state);
         text::refresh(state);
-        if state.browser.borrow().is_some() {
+        if state.browser.borrow().is_some() || state.grid.borrow().is_some() {
             layout(hwnd, state);
         }
         let dark = i32::from(themed_dark);
@@ -1694,142 +1893,15 @@ unsafe fn apply_theme(hwnd: HWND, state: &WindowState) {
     }
 }
 
-unsafe fn initial_bounds(origin: HWND, dpi: u32, sizing: Sizing) -> (i32, i32, i32, i32) {
-    let mut cursor = POINT::default();
-    // SAFETY: cursor is writable and the monitor functions accept these coordinates
-    // or a window handle. In the absence of a monitor, let the OS pick a position.
-    let monitor = unsafe {
-        if origin.is_null() {
-            GetCursorPos(&mut cursor);
-            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
-        } else {
-            MonitorFromWindow(origin, MONITOR_DEFAULTTONEAREST)
-        }
-    };
-    let width = scaled(710, dpi);
-    let height = scaled(470, dpi);
-    // SAFETY: monitor is obtained immediately above and the helper handles errors.
-    let Some(info) = (unsafe { monitor_info(monitor) }) else {
-        return (CW_USEDEFAULT, CW_USEDEFAULT, width, height);
-    };
-    let bounds = preferred(info.rcWork, dpi, sizing);
-    (
-        bounds.left,
-        bounds.top,
-        bounds.right - bounds.left,
-        bounds.bottom - bounds.top,
-    )
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Sizing {
-    Standard,
-    Document,
-    Wide,
-}
-
-fn preferred(work: RECT, dpi: u32, policy: Sizing) -> RECT {
-    let (x, y, max_w, max_h) = match policy {
-        Sizing::Standard => (74, 86, 1440, 1180),
-        Sizing::Document => (65, 92, 1140, 1450),
-        Sizing::Wide => (85, 86, 1720, 1180),
-    };
-    let w = (work.right - work.left).max(1);
-    let h = (work.bottom - work.top).max(1);
-    let width = (w * x / 100)
-        .clamp(scaled(710, dpi), scaled(max_w, dpi))
-        .min(w);
-    let height = (h * y / 100)
-        .clamp(scaled(470, dpi), scaled(max_h, dpi))
-        .min(h);
-    let left = work.left + (w - width) / 2;
-    let top = work.top + (h - height) / 2;
-    RECT {
-        left,
-        top,
-        right: left + width,
-        bottom: top + height,
-    }
-}
-
-fn constrain(rect: RECT, work: RECT) -> RECT {
-    let width = (rect.right - rect.left).min(work.right - work.left);
-    let height = (rect.bottom - rect.top).min(work.bottom - work.top);
-    let left = rect.left.clamp(work.left, work.right - width);
-    let top = rect.top.clamp(work.top, work.bottom - height);
-    RECT {
-        left,
-        top,
-        right: left + width,
-        bottom: top + height,
-    }
-}
-
-unsafe fn refit(hwnd: HWND, state: &WindowState, suggested: Option<RECT>) {
-    unsafe {
-        if IsIconic(hwnd) != 0 {
-            return;
-        }
-        let mut rect = RECT::default();
-        if let Some(next) = suggested {
-            rect = next
-        } else if GetWindowRect(hwnd, &mut rect) == 0 {
-            return;
-        }
-        let Some(m) = monitor_info(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST)) else {
-            return;
-        };
-        if state.restore_window.get().is_some() {
-            position_rect(hwnd, m.rcMonitor, 0)
-        } else if IsZoomed(hwnd) == 0 {
-            position_rect(hwnd, constrain(rect, m.rcWork), 0)
-        }
-    }
-}
-
-unsafe fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
-    if monitor.is_null() {
-        return None;
-    }
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: info has the required size and writable storage for monitor bounds.
-    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info)
-}
-
-unsafe fn position_rect(hwnd: HWND, rect: RECT, flags: SET_WINDOW_POS_FLAGS) {
-    // SAFETY: caller owns the live window and supplies a screen-space rectangle.
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            null_mut(),
-            rect.left,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            SWP_NOZORDER | SWP_NOACTIVATE | flags,
-        );
-    }
-}
-
-unsafe fn dpi_for_window(hwnd: HWND) -> u32 {
-    // SAFETY: the API takes a handle value, returning zero when invalid. The
-    // system DPI remains a valid fallback while the window is being created.
-    unsafe {
-        let dpi = GetDpiForWindow(hwnd);
-        if dpi == 0 {
-            GetDpiForSystem().max(96)
-        } else {
-            dpi
-        }
-    }
-}
-
-fn scaled(value: i32, dpi: u32) -> i32 {
-    ((i64::from(value) * i64::from(dpi) + 48) / 96) as i32
-}
+#[path = "placement.rs"]
+mod placement;
+pub use placement::Sizing;
+#[cfg(test)]
+use placement::{constrain, preferred};
+use placement::{
+    dpi_for_window, finish_initial_placement, initial_bounds, monitor_info, position_rect, refit,
+    scaled,
+};
 
 fn wide(text: &str, multiline: bool) -> Vec<u16> {
     let mut result = Vec::with_capacity(text.len() + 1);
